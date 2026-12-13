@@ -91,27 +91,55 @@ def _iou(a, b):
     return inter / (aa + ab - inter + 1e-9)
 
 
+def _inter_min_ratio(a, b):
+    """交集 / 較小框面積：判斷「小框是否幾乎落在另一框內」（重複框/同一人碎片）。"""
+    ix1 = max(a[0], b[0]); iy1 = max(a[1], b[1])
+    ix2 = min(a[2], b[2]); iy2 = min(a[3], b[3])
+    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    aa = (a[2]-a[0]) * (a[3]-a[1]); ab = (b[2]-b[0]) * (b[3]-b[1])
+    return inter / (min(aa, ab) + 1e-9)
+
+
 def _remove_persons_except_largest(bgr, keep_n, types_extra):
     """保護最大 keep_n 人，其餘路人逐個 remove_object_at（小塊先）。
 
-    重疊保護：與受保護框 IoU>0.15 的偵測視為同一人（重複框），跳過不修
-    （ig06 教訓：重複大框誤刪把前景主體溶掉）。
+    2026-12-13 19:11（Muse #2）：保護框改用「全圖偵測 + 放寬單框上限」選最大人物。
+    前景主體常佔 >20% 畫面，原本通用過濾器（max 20%）會把主體框濾掉，導致只保護到
+    主體的碎片框、遮罩反而蓋到主體的臉/身體。分片偵測只用來找「要移除的目標」，
+    任何與保護框交集 >50% 的碎片（同一人的頭/手/腳）一律跳過。
     """
     H, W = bgr.shape[:2]
+    _area = lambda f: (f["box"][2]-f["box"][0]) * (f["box"][3]-f["box"][1])
+    # 1) 保護框：全圖偵測（不用分片碎片），單框上限放寬到 75%
+    persons_full = declutter.find_clutter(bgr, ["person"], tiles=False)
+    persons_full = declutter._filter_removable(
+        persons_full, bgr.shape, max_ratio=0.75,
+        min_area=declutter.AGGR_MIN_AREA, min_dim=declutter.AGGR_MIN_DIM)
+    persons_full.sort(key=lambda f: -_area(f))
+    protected = []
+    for f in persons_full:
+        if all(_inter_min_ratio(f["box"], p["box"]) <= 0.75 for p in protected):
+            protected.append(f)
+        if len(protected) >= keep_n:
+            break
+    # 2) 全部偵測（含分片）用來找目標；保護不足時退回最大碎片
     persons = declutter.find_clutter(bgr, ["person"])
     persons = declutter._filter_removable(
         persons, bgr.shape, min_area=declutter.AGGR_MIN_AREA,
         min_dim=declutter.AGGR_MIN_DIM)
-    persons.sort(key=lambda f: -((f["box"][2]-f["box"][0]) * (f["box"][3]-f["box"][1])))
-    protected = persons[:keep_n]
+    persons.sort(key=lambda f: -_area(f))
+    if not protected:
+        protected = persons[:keep_n]
     prot_boxes_px = [p["box"] for p in protected]
-    targets = [f for f in persons[keep_n:]
-               if all(_iou(f["box"], p["box"]) <= 0.15 for p in protected)]
-    print(f"[主體保護] 偵測 {len(persons)} 人，保留最大 {keep_n} 人"
-          f"（重疊重複框已排除），移除其餘 {len(targets)} 人")
+    _prot_masks = [p["mask"] for p in protected if p.get("mask") is not None]
+    targets = [f for f in persons
+               if all(_inter_min_ratio(f["box"], p["box"]) <= 0.5 for p in protected)]
+    print(f"[主體保護] 全圖偵測 {len(persons_full)} 人、分片合計 {len(persons)} 人，"
+          f"保留 {len(protected)} 位前景主體（完整 bbox），移除其餘 {len(targets)} 人")
     declutter.last_protected = [{
         "label": p["label"],
         "box_pct": [p["box"][0]/W*100, p["box"][1]/H*100, p["box"][2]/W*100, p["box"][3]/H*100],
+        "mask": p.get("mask"),
     } for p in protected]
     targets.sort(key=lambda f: (f["box"][2]-f["box"][0]) * (f["box"][3]-f["box"][1]))
     cur = bgr
@@ -120,7 +148,8 @@ def _remove_persons_except_largest(bgr, keep_n, types_extra):
     for f in targets[:40]:
         x1, y1, x2, y2 = f["box"]
         pct = [x1 / W * 100, y1 / H * 100, x2 / W * 100, y2 / H * 100]
-        patched, _b = declutter.remove_object_at(cur, pct, protect_boxes_px=prot_boxes_px)
+        patched, _b = declutter.remove_object_at(
+            cur, pct, protect_boxes_px=prot_boxes_px, protect_masks=_prot_masks)
         if patched is not None:
             cur = patched
             n_done += 1
@@ -363,7 +392,10 @@ def run_one(tag: str) -> dict:
                     _prot_px = [[p["box_pct"][0]/100*cur.shape[1], p["box_pct"][1]/100*cur.shape[0],
                                  p["box_pct"][2]/100*cur.shape[1], p["box_pct"][3]/100*cur.shape[0]]
                                 for p in (declutter.last_protected or [])]
-                    patched, _b = declutter.remove_object_at(cur, bbox, protect_boxes_px=_prot_px)
+                    _prot_mk = [p.get("mask") for p in (declutter.last_protected or [])
+                                if p.get("mask") is not None]
+                    patched, _b = declutter.remove_object_at(
+                        cur, bbox, protect_boxes_px=_prot_px, protect_masks=_prot_mk)
                     if patched is not None:
                         cur = patched
                         residue_n += 1

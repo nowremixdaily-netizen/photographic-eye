@@ -63,7 +63,7 @@ SDXL_MODEL_ID = "diffusers/stable-diffusion-xl-1.0-inpainting-0.1"
 SDXL_STRENGTH = 0.98           # Muse 2026-12-13：0.85-1.0 高強度防鬼影（半透明殘影主因是強度不足）
 SDXL_GUIDANCE = 4.0            # Muse v9：cfg<=4（高 cfg 會幻覺新物件）
 SDXL_STEPS = 30
-INPAINT_CONTEXT_PAD = 0.10    # 裁切時四周多留 10% context
+INPAINT_CONTEXT_PAD = 0.85    # 裁切時四周多留 85% context（Muse 19:11：裁切區至少一半真背景，防重建人形）
 INPAINT_LONG_EDGE = 1024      # 裁切區縮放長邊
 BRIGHT_MATCH_MIN_AREA = 0.002  # 亮度一致性檢查：只對 ≥0.2% 畫面的修補區做
 BRIGHT_MATCH_TOL = 0.10       # 修補區比周圍暗超過 10% → 對齊周圍亮度/色溫再貼回
@@ -594,8 +594,22 @@ def _inpaint_region(bgr: np.ndarray, mask: np.ndarray,
     from hard_paste_patch import hard_paste, protect_subject, binarize_mask
     h, w = bgr.shape[:2]
     mask = binarize_mask(mask)
-    if subject_bbox is not None:
-        mask = protect_subject(mask, subject_bbox)
+    # subject_bbox 可為單一框或框清單（Muse 19:11：ig06 必須同時保護兩位前景人物）
+    if subject_bbox is None:
+        _subj_boxes = []
+    elif isinstance(subject_bbox, (list, tuple)) and subject_bbox \
+            and isinstance(subject_bbox[0], (list, tuple)):
+        _subj_boxes = list(subject_bbox)
+    else:
+        _subj_boxes = [subject_bbox]
+    _spad = max(20, int(w * 40.0 / 1080.0))  # 1080 基準 40px，至少 20px
+    for _sb in _subj_boxes:
+        if _sb is None:
+            continue
+        mask = protect_subject(mask, _sb, pad=_spad)
+    if _subj_boxes:
+        _dlog(f"主體保護（貼回層）：{len(_subj_boxes)} 框外擴 {_spad}px "
+              f"{[[int(v) for v in _b] for _b in _subj_boxes]}")
     ys, xs = np.where(mask > 0)
     if len(xs) == 0:
         return None
@@ -797,6 +811,9 @@ def _pick_backend(found: list[dict], mask_ratio: float, force: str | None = None
     if force:
         return force
     if _get_models()[1] is not None:
+        # Muse 19:11：大遮罩塊（≥8%）優先 LaMa，避免 SDXL 重建人形
+        if mask_ratio >= BATCH_MASK_RATIO_CAP:
+            _dlog(f"大遮罩 {mask_ratio*100:.1f}% → 後端優先 LaMa")
         return "lama"
     return "sdxl"
 
@@ -866,11 +883,14 @@ def _ghost_repair(bgr: np.ndarray, out: np.ndarray, mask: np.ndarray,
             _dlog(f"自檢未過（第{attempt+1}次）：遮罩區相似度過高（{frac_low*100:.0f}%像素幾乎未變）= 鬼影")
         dil = 14 + attempt * 10  # 逐次擴大（吃掉遮罩邊緣殘影輪廓）
         sub = cv2.dilate(sub, np.ones((dil, dil), np.uint8))
-        # 主體保護：重修遮罩不得與受保護主體（外擴 40px）重疊（Muse v12 #3）
-        _gsb = None
-        if last_protected:
-            _bp0 = (last_protected[0].get("box_pct") or [0, 0, 0, 0])
-            _gsb = [_bp0[0] / 100 * w, _bp0[1] / 100 * h, _bp0[2] / 100 * w, _bp0[3] / 100 * h]
+        # 主體保護：重修遮罩不得與任何受保護主體（外擴 40px）重疊（Muse v12 #3 / 19:11）
+        _gsb = []
+        for _p in (last_protected or []):
+            _bp = _p.get("box_pct") or []
+            if len(_bp) >= 4:
+                _gsb.append([_bp[0] / 100 * w, _bp[1] / 100 * h,
+                             _bp[2] / 100 * w, _bp[3] / 100 * h])
+        _gsb = _gsb or None
         _pad = max(10, int(w * 40.0 / 1080.0))
         for _p in (last_protected or []):
             _bp = _p.get("box_pct") or []
@@ -883,8 +903,13 @@ def _ghost_repair(bgr: np.ndarray, out: np.ndarray, mask: np.ndarray,
         if (sub > 0).sum() < 30:
             return out
         # 模糊修復改走備援後端（LaMa 糊 → SDXL 原生；反之亦然）
+        # Muse 19:11：大遮罩塊優先 LaMa（SDXL 高強度會把人形重建回來）
+        _sub_ratio = float((sub > 0).sum()) / float(sub.size)
         use_backend = ("sdxl" if backend == "lama" else "lama") if blur_only \
             else (backend or "lama")
+        if _sub_ratio >= BATCH_MASK_RATIO_CAP and _get_models()[1] is not None:
+            use_backend = "lama"
+            _dlog(f"大遮罩塊（{_sub_ratio*100:.1f}%）優先 LaMa 重修")
         out2 = _inpaint_region(out, sub, backend=use_backend, strength=GHOST_STRENGTH, subject_bbox=_gsb)
         if out2 is None or _diff_in_mask(out, out2, sub) < DIFF_GUARD_MIN:
             alt = "sdxl" if use_backend == "lama" else "lama"
@@ -1008,7 +1033,8 @@ def declutter(bgr: np.ndarray, allowed_types: list[str],
             mask[_y1:_y2, _x1:_x2] = 0
         _dlog(f"呼叫端主體保護區扣除：{protect_boxes_pct}")
     mask_ratio = float((mask > 0).sum()) / float(mask.size)
-    _subj_box = _protected[0]["box"] if _protected else None
+    # 全部受保護主體框（Muse 19:11：不只第一位；ig06 兩位前景人物都要保護）
+    _subj_box = [list(_p["box"]) for _p in _protected] or None
     _dlog(f"遮罩佔畫面 {mask_ratio*100:.2f}%")
     if mask_ratio < MASK_RATIO_MIN:
         last_error = f"遮罩異常地小（{mask_ratio*100:.2f}%）"
@@ -1016,6 +1042,10 @@ def declutter(bgr: np.ndarray, allowed_types: list[str],
     if mask_ratio > BATCH_MASK_RATIO_CAP:
         # 2026-12-13 v7：單塊 >8% → 按相鄰關係分組逐塊修（防整條走道一次修幻覺出車輛/怪物）
         backend = force_backend or _pick_backend(found, mask_ratio)
+        # Muse 19:11：大遮罩塊優先 LaMa（純背景延續，不會重建人形）
+        if backend != "lama" and _get_models()[1] is not None:
+            _dlog(f"大遮罩塊優先 LaMa（原 {backend}）")
+            backend = "lama"
         _dlog(f"遮罩 {mask_ratio*100:.1f}% 超過單塊上限 {BATCH_MASK_RATIO_CAP*100:.0f}% → 分區逐塊修復（後端={backend}）")
         batches = _split_mask_batches(mask, BATCH_MASK_RATIO_CAP)
         current = bgr
@@ -1180,10 +1210,13 @@ def _sweep_tiny_people(bgr: np.ndarray) -> tuple[Optional[np.ndarray], list[dict
 
 def remove_object_at(bgr: np.ndarray, bbox_pct: list[float],
                      down: float = 0.10,
-                     protect_boxes_px: list | None = None) -> tuple[Optional[np.ndarray], list[float]]:
+                     protect_boxes_px: list | None = None,
+                     protect_masks: list | None = None) -> tuple[Optional[np.ndarray], list[float]]:
     """VLM 指認的任意雜物：百分比 bbox → 小幅擴張的框遮罩 → LaMa 預設/SDXL 備援。
 
-    protect_boxes_px：受保護主體像素框清單，其外擴 20px 區域從遮罩扣除（Muse v9 #2）。
+    protect_boxes_px：受保護主體像素框清單，其外擴 40px 區域從遮罩扣除（Muse v9 #2）。
+    protect_masks：受保護主體的實際分割遮罩（全圖 uint8）；有提供時優先用它（外擴 40px），
+    只遮真正的主體像素，不會把旁邊路人一起保護掉（Muse 19:11）。
     """
     global last_error
     last_error = ""
@@ -1197,8 +1230,21 @@ def remove_object_at(bgr: np.ndarray, bbox_pct: list[float],
         return None, []
     exp = _expand_box_ground(box, bgr.shape, down=down, side=0.03, up=0.03)
     mask = _mask_union_rects(bgr.shape, [exp])
-    # 主體保護：受保護框外擴 20px（1080 基準）禁止進遮罩
-    if protect_boxes_px:
+    # 主體保護：優先使用主體實際分割遮罩（外擴 40px），否則退回 bbox（1080 基準 40px）
+    if protect_masks:
+        _padm = max(10, int(w * 40.0 / 1080.0))
+        _k = np.ones((_padm * 2 + 1, _padm * 2 + 1), np.uint8)
+        for _pm in protect_masks:
+            if _pm is None:
+                continue
+            _pmk = ((np.asarray(_pm) > 0).astype(np.uint8)) * 255
+            if _pmk.shape[:2] != (h, w):
+                _pmk = cv2.resize(_pmk, (w, h), interpolation=cv2.INTER_NEAREST)
+            mask[cv2.dilate(_pmk, _k) > 0] = 0
+        if (mask > 0).sum() < 30:
+            last_error = "遮罩全在主體保護區內，跳過"
+            return None, []
+    elif protect_boxes_px:
         _pad = max(10, int(w * 40.0 / 1080.0))
         for _pb in protect_boxes_px:
             _x1 = max(0, int(_pb[0]) - _pad); _y1 = max(0, int(_pb[1]) - _pad)
@@ -1218,7 +1264,12 @@ def remove_object_at(bgr: np.ndarray, bbox_pct: list[float],
         backend = "lama"
     else:
         backend = "sdxl" if _get_sdxl_pipe() is not None else "lama"
-    _sb = protect_boxes_px[0] if protect_boxes_px else None
+    # 已用主體分割遮罩扣除時，不再用 bbox 二次扣除（否則旁邊路人會被一起保護住）
+    _sb = None if protect_masks else (
+        [list(b) for b in protect_boxes_px] if protect_boxes_px else None)
+    _dlog(f"remove_object_at：遮罩 {mask_ratio*100:.2f}% 後端={backend}"
+          f"{'（大遮罩優先 LaMa）' if mask_ratio >= BATCH_MASK_RATIO_CAP else ''}"
+          f"，主體保護={'分割遮罩' if protect_masks else ('bbox' if protect_boxes_px else '無')}")
     out = _inpaint_region(bgr, mask, backend=backend, subject_bbox=_sb)
     if out is None or _diff_in_mask(bgr, out, mask) < DIFF_GUARD_MIN:
         alt = "sdxl" if backend == "lama" else "lama"

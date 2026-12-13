@@ -1,0 +1,1019 @@
+# -*- coding: utf-8 -*-
+"""攝影眼 LINE Bot — 主程式
+
+流程（見 FLOW.md）：
+  用戶傳照片 → 下載 → qwen2.5vl 評分(0-100) → 無條件修圖 →
+  評分修圖版（分數沒變高就加強修圖）→ 回傳 前/後分數 + 修圖後照片
+
+還原筆記：本專案 2026-12-04 因清理腳本誤刪，於 2026-12-09 依 shell 紀錄重建。
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import base64
+import io
+import json
+import os
+import threading
+import time
+import uuid
+from pathlib import Path
+
+import numpy as np
+import requests
+from fastapi import BackgroundTasks, FastAPI, Request
+from fastapi.responses import JSONResponse, Response
+from PIL import Image
+
+import polish
+import scoring
+
+BASE_DIR = Path(__file__).resolve().parent
+OUT_DIR = BASE_DIR / "out"
+OUT_DIR.mkdir(exist_ok=True)
+
+# ---------------------------------------------------------------------------
+# stdout/stderr 強制 UTF-8（Windows 重新導向時預設 cp950，emoji 會炸掉整個流程）
+# ---------------------------------------------------------------------------
+import sys as _sys
+
+for _stream in (_sys.stdout, _sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+# ---------------------------------------------------------------------------
+# .env 載入（不依賴 python-dotenv）
+# ---------------------------------------------------------------------------
+def load_env(path: Path) -> None:
+    if not path.exists():
+        return
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        os.environ.setdefault(k.strip(), v.strip())
+
+
+load_env(BASE_DIR / ".env")
+
+CHANNEL_SECRET = os.environ.get("LINE_CHANNEL_SECRET", "").strip()
+CHANNEL_ACCESS_TOKEN = os.environ.get("LINE_CHANNEL_ACCESS_TOKEN", "").strip()
+PUBLIC_BASE = os.environ.get("PUBLIC_BASE", "").rstrip("/")
+MODEL = os.environ.get("OLLAMA_MODEL", scoring.DEFAULT_MODEL)
+PORT = int(os.environ.get("PORT", "8000"))
+_seen_base_url = ""
+ADMIN_KEY = os.environ.get("ADMIN_KEY", "").strip()
+
+if not CHANNEL_SECRET or not CHANNEL_ACCESS_TOKEN:
+    print("[攝影眼] 警告：.env 缺少 LINE_CHANNEL_SECRET / LINE_CHANNEL_ACCESS_TOKEN，"
+          "請到 LINE Developers Console 複製後填入 .env")
+
+
+def public_base_url() -> str:
+    """對外網址：優先 live ngrok（避免 .env 舊網址卡住），其次 env PUBLIC_BASE，再 fallback。"""
+    # 1) live ngrok local API
+    try:
+        r = requests.get("http://127.0.0.1:4040/api/tunnels", timeout=2)
+        tunnels = (r.json() or {}).get("tunnels", [])
+        for t in tunnels:
+            url = (t.get("public_url") or "").rstrip("/")
+            if url.startswith("https://"):
+                return url
+    except Exception:
+        pass
+    # 2) webhook Host 自動偵測
+    if _seen_base_url:
+        return _seen_base_url
+    # 3) env（非空才用）
+    if PUBLIC_BASE:
+        return PUBLIC_BASE
+    return "" 
+
+LINE_API = "https://api.line.me/v2/bot"
+LINE_DATA_API = "https://api-data.line.me/v2/bot"  # 內容下載專用網域
+
+# ---------------------------------------------------------------------------
+# 小工具
+# ---------------------------------------------------------------------------
+_seen: dict[str, float] = {}          # message_id → time，防止 LINE 重送造成重複回覆
+_seen_lock = threading.Lock()
+_ollama_lock = threading.Lock()      # 序列化視覺模型推論，避免 VRAM 爆炸
+
+
+def mark_seen(msg_id: str) -> bool:
+    """回 True = 第一次看到；False = 重复訊息，應略過。"""
+    now = time.time()
+    with _seen_lock:
+        # 順手清掉 10 分鐘以上的舊紀錄
+        if len(_seen) > 500:
+            for k in [k for k, t in _seen.items() if now - t > 600]:
+                _seen.pop(k, None)
+        if msg_id in _seen and now - _seen[msg_id] < 600:
+            return False
+        _seen[msg_id] = now
+        return True
+
+
+FEEDBACK_FILE = BASE_DIR / "feedback.jsonl"
+
+
+PROC_LOG = BASE_DIR / "proc.log"
+
+
+def _log(msg: str) -> None:
+    """永不拋例外的日誌：同步寫 UTF-8 檔案（診斷用）+ stdout。
+
+    檔案 log 是唯一可靠的現場證據（PowerShell 管線會吃掉 stdout）。
+    """
+    line = f"[{time.strftime('%m-%d %H:%M:%S')}] {msg}"
+    try:
+        # 8MB 上限保護：超過就從頭重寫
+        try:
+            if PROC_LOG.exists() and PROC_LOG.stat().st_size > 8 * 1024 * 1024:
+                PROC_LOG.write_text("", encoding="utf-8")
+        except Exception:
+            pass
+        with open(PROC_LOG, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except Exception:
+        pass
+    try:
+        print(line, flush=True)
+    except UnicodeEncodeError:
+        try:
+            print(line.encode("ascii", "replace").decode(), flush=True)
+        except Exception:
+            pass
+
+
+def line_headers() -> dict:
+    return {
+        "Authorization": f"Bearer {CHANNEL_ACCESS_TOKEN}",
+        "Content-Type": "application/json",
+    }
+
+
+def reply_text(reply_token: str, text: str) -> bool:
+    try:
+        r = requests.post(
+            f"{LINE_API}/message/reply",
+            headers=line_headers(),
+            json={"replyToken": reply_token,
+                  "messages": [{"type": "text", "text": text}]},
+            timeout=15,
+        )
+        if r.status_code != 200:
+            _log(f"reply 失敗 HTTP {r.status_code}: {r.text[:200]}")
+        return r.status_code == 200
+    except requests.RequestException as e:
+        _log(f"reply 例外: {e}")
+        return False
+
+
+def push_text(user_id: str, text: str) -> bool:
+    try:
+        r = requests.post(
+            f"{LINE_API}/message/push",
+            headers=line_headers(),
+            json={"to": user_id, "messages": [{"type": "text", "text": text}]},
+            timeout=15,
+        )
+        return r.status_code == 200
+    except requests.RequestException:
+        return False
+
+
+def send_result(reply_token: str, user_id: str, text: str, image_url: str) -> None:
+    """優先用 reply token；過期就退回 push。"""
+    messages = [
+        {"type": "text", "text": text},
+        {"type": "image", "originalContentUrl": image_url, "previewImageUrl": image_url},
+    ]
+    try:
+        r = requests.post(
+            f"{LINE_API}/message/reply",
+            headers=line_headers(),
+            json={"replyToken": reply_token, "messages": messages},
+            timeout=15,
+        )
+        if r.status_code == 200:
+            _log("結果已用 reply 送出 ✅")
+            return
+        _log(f"結果 reply 失敗 HTTP {r.status_code}: {r.text[:200]} → 改 push")
+    except requests.RequestException as e:
+        _log(f"結果 reply 例外: {e} → 改 push")
+    if user_id:
+        try:
+            r = requests.post(
+                f"{LINE_API}/message/push",
+                headers=line_headers(),
+                json={"to": user_id, "messages": messages},
+                timeout=15,
+            )
+            if r.status_code == 200:
+                _log("結果已用 push 送出 ✅")
+            else:
+                _log(f"push 也失敗 HTTP {r.status_code}: {r.text[:200]}")
+        except requests.RequestException as e:
+            _log(f"push 例外: {e}")
+    else:
+        _log("沒有 userId，無法 push")
+
+
+def download_line_content(message_id: str) -> bytes | None:
+    try:
+        r = requests.get(
+            f"{LINE_DATA_API}/message/{message_id}/content",
+            headers=line_headers(),
+            timeout=60,
+        )
+        if r.status_code == 200 and r.content:
+            _log(f"下載內容 OK: {message_id} ({len(r.content)} bytes)")
+            return r.content
+        _log(f"下載內容失敗 HTTP {r.status_code}: {r.text[:200]}")
+    except requests.RequestException as e:
+        _log(f"下載內容例外: {e}")
+    return None
+
+
+def record_feedback(user_id: str, text: str) -> None:
+    """把 LINE 上的文字回饋存檔（AI 師傅的迭代迴路入口）。"""
+    import datetime
+    entry = {"time": datetime.datetime.now().strftime("%m-%d %H:%M"),
+             "userId": user_id, "text": text[:20000]}
+    try:
+        with open(FEEDBACK_FILE, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+def load_feedback(since: int = 0):
+    entries = []
+    if FEEDBACK_FILE.exists():
+        for line in FEEDBACK_FILE.read_text(encoding="utf-8").splitlines():
+            try:
+                entries.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+    return entries[since:], len(entries)
+
+
+# ---------------------------------------------------------------------------
+# 核心處理流程
+# ---------------------------------------------------------------------------
+def process_photo(user_id: str, message_id: str) -> dict:
+    """跑完整修圖管線，回傳結果 dict（不直接送 LINE）。"""
+    _log(f"開始處理照片 msg={message_id} user={user_id[:10]}…")
+    try:
+        return _process_photo_inner(user_id, message_id)
+    except Exception as e:
+        import traceback
+        _log(f"處理照片未捕捉例外: {e}\n{traceback.format_exc()}")
+        return {"failed": f"處理異常: {e}"}
+
+
+def _process_photo_inner(user_id: str, message_id: str) -> dict:
+    raw = download_line_content(message_id)
+    if raw is None:
+        return {"failed": "照片下載失敗（可能超過保留期），請重傳"}
+
+    # 1) 雙評審維度分析（大眾 + 技術）
+    _log(f"雙評審評分中… ({len(raw)} bytes)")
+    with _ollama_lock:
+        s0 = scoring.analyze_photo(raw, model=MODEL)
+    _log(f"原圖分析: {s0}")
+    if s0 is None:
+        # 評分服務掛了仍然「無條件修圖」
+        fixed = polish.polish_image(raw, strength=2)
+        if fixed:
+            name = _save_output(message_id, fixed, raw_bytes=raw)
+            return {"failed": None,
+                    "line": "評分服務暫時不線上，但攝影眼仍先把照片修好了 👀✨",
+                    "image_url": f"{public_base_url()}/files/{name}"}
+        return {"failed": "這張圖我處理不了（可能不是 JPEG/PNG）。換一張試試？"}
+
+    # 2) 場景判定：主體是什麼、有沒有雜物/廣角失真
+    _log("場景判定中（主體/雜物/失真）…")
+    with _ollama_lock:
+        scene = scoring.analyze_scene(raw, model=MODEL)
+    _log(f"場景: {scene}")
+
+    work_raw = raw
+    clean_note = ""
+    sr_used = False
+
+    # 2.5) 📐 構圖裁切（Muse 09:37：先裁切 → 再干擾移除 → 再調色）
+    #      qwen 判斷主體位置/視線方向/留白/視�重量 → 給具體裁切框；
+    #      硬性保護：每邊 ≤25%、主體 bbox 完整保留、面朝側留白不裁。
+    try:
+        with _ollama_lock:
+            crop_info = scoring.analyze_crop(raw, model=MODEL)
+        _log(f"構圖裁切判定: {crop_info}")
+        if crop_info and crop_info.get("needs_crop"):
+            c = crop_info["crop"]
+            bgr0 = undistort_bgr_from_bytes(raw)
+            cropped_bgr, px = scoring.apply_crop_pct(bgr0, c)
+            if cropped_bgr is not None:
+                work_raw = bytes_from_bgr(cropped_bgr)
+                crop_pct_txt = (f"L{c['left']}% T{c['top']}% "
+                                 f"R{c['right']}% B{c['bottom']}%")
+                _log(f"📐 已裁切 {crop_pct_txt}｜{crop_info.get('reason')}"
+                     f"｜面朝={crop_info.get('faces')}")
+                for cl in (crop_info.get("clamped") or []):
+                    _log(f"📐 裁切保護夾: {cl}")
+                clean_note = (clean_note + "\n" if clean_note else "") + \
+                    (f"📐 構圖裁切 {crop_pct_txt}（{crop_info.get('reason')}）")
+            else:
+                _log("📐 裁切幅度異常，保守不裁")
+        elif crop_info:
+            _log(f"📐 不裁切（{crop_info.get('reason')}）")
+    except Exception as e:
+        _log(f"構圖裁切流程異常: {e}")
+
+    # 3) 🧹 雜物移除 — 2026-12-12 v3：**不再依賴 VLM 的 clutter_classes 開關**
+    #    （VLM 非確定性：同一張鬼仔巷 18:07 判 person/backpack/handbag、
+    #     19:03 判空陣列 → 整條移除管線被跳過、只回調色圖。）
+    #    新規則：與 diag 測試完全相同的管線，Webhook 一律跑——
+    #    - 人像/合照主體（is_about_people=True）→ 不移除（保護人像）
+    #    - 場景/街景/景點 → 完整類別偵測：person, umbrella, backpack, handbag,
+    #      suitcase, bicycle, car, motorcycle, bus, truck → 積極移除
+    #    - 場景判定掛掉 → 保守模式（清非人物雜物，不動人）
+    #    - 群眾自動保險：YOLO 人太多/人遮罩太大 → 降為保守（避免把團體照清光）
+    if scene is not None:
+        is_about_people = bool(scene.get("is_about_people", True))
+    else:
+        is_about_people = None  # 場景判定失敗：未知
+    import declutter as _declutter_mod
+    clutter_types = list(_declutter_mod.ALLOW_KEYS)  # 與 diag 完全相同的完整類別
+    aggressive_people = (is_about_people is False)
+    if is_about_people:
+        clutter_types = []  # 人像主體：絕不動人
+    elif is_about_people is None:
+        # 場景未知：只清「不屬於人身上的」非人物雜物（保險起見不動人）
+        clutter_types = [t for t in _declutter_mod.ALLOW_KEYS if t != "person"]
+        aggressive_people = False
+    if clutter_types and not (is_about_people and all(t == "person" for t in clutter_types)):
+        try:
+            bgr = _declutter_mod.cv2_rgb_to_bgr(
+                np.asarray(Image.open(io.BytesIO(work_raw)).convert("RGB")))
+            # 群眾保險（2026-12-12 v4）：密集街景/機場 = 合法清除對象，
+            # 只有「人物本身就是主體」才保護：巨大人框（>12% 畫面 each）≥3，
+            # 或人物框總覆蓋 > 55%（近距團體合照特徵）
+            if aggressive_people:
+                probe = _declutter_mod.find_clutter(bgr, ["person"])
+                n_person = len([f for f in probe if f.get("cls") == 0])
+                frame_area = bgr.shape[0] * bgr.shape[1]
+                big_persons = 0
+                person_cov = 0.0
+                for f in probe:
+                    fa = (f["box"][2] - f["box"][0]) * (f["box"][3] - f["box"][1])
+                    person_cov += fa
+                    if fa > frame_area * 0.12:
+                        big_persons += 1
+                _log(f"群眾保險探測: 偵測到 {n_person} 人（巨大 {big_persons}、"
+                     f"覆蓋 {person_cov / frame_area * 100:.0f}%）")
+                if big_persons >= 3 or person_cov > frame_area * 0.55:
+                    _log("人物過大/覆蓋過高 → 判定為團體合照，保守模式（不動人）")
+                    aggressive_people = False
+                    clutter_types = [t for t in clutter_types if t != "person"]
+            passes = 4 if aggressive_people else 1
+            cleaned, removed = _declutter_mod.declutter_full(
+                bgr, clutter_types, passes=passes, aggressive_people=aggressive_people)
+            if cleaned is not None and removed:
+                buf = io.BytesIO()
+                Image.fromarray(_declutter_mod.cv2_bgr_to_rgb(cleaned)).save(
+                    buf, "JPEG", quality=95)
+                work_raw = buf.getvalue()
+                labels = {}
+                for f in removed:
+                    labels[f["label"]] = labels.get(f["label"], 0) + 1
+
+                # 殘留複查（2026-12-12 v5：一律跑，四象限放大掃描＋白名單補刀）
+                # 只補刀「人/傘/車/行李/垃圾桶/錐」等明確目標；圍籬/電箱/欄杆等
+                # 建築類誤報不動（鬼仔巷案例：把牆面誤當圍籬修出綠色色塊）。
+                _RESIDUE_OK = ("人", "傘", "車", "行李", "背包", "推車", "垃圾桶",
+                               "錐", "摩托", "單車", "腳踏", "電線", "桿",
+                               "立牌", "架子", "金屬架", "輪胎", "輪子", "車牌")
+                _RESIDUE_NO = ("圍籬", "電箱", "欄杆", "警示", "招牌", "建築", "門", "牆")
+                with _ollama_lock:
+                    residue = scoring.verify_objects_quadrants(work_raw, model=MODEL)
+                    if residue is None or not residue.get("items"):
+                        residue = scoring.verify_objects(work_raw, model=MODEL)
+                _log(f"殘留複查(四象限VLM): {residue}")
+                if residue and residue.get("items"):
+                    n_res = 0
+                    for item in residue["items"][:3]:
+                        bbox = item.get("bbox_pct")
+                        desc = item.get("desc", "")
+                        if not bbox:
+                            continue
+                        if any(k in desc for k in _RESIDUE_NO):
+                            _log(f"殘留跳過（建築類誤報）: {desc} bbox={bbox}")
+                            continue
+                        if not any(k in desc for k in _RESIDUE_OK):
+                            _log(f"殘留跳過（不在清除白名單）: {desc} bbox={bbox}")
+                            continue
+                        area_pct = (bbox[2] - bbox[0]) * (bbox[3] - bbox[1])
+                        if area_pct > 8 * 100:
+                            _log(f"殘留跳過（框過大，誤報風險）: {desc} bbox={bbox}")
+                            continue
+                        patched, _box = _declutter_mod.remove_object_at(cleaned, bbox)
+                        if patched is not None:
+                            cleaned = patched
+                            n_res += 1
+                            labels["殘留"] = labels.get("殘留", 0) + 1
+                            removed.append({"label": "殘留", "cls": -1, "conf": 0.0})
+                            _log(f"殘留移除: {desc} bbox={bbox}")
+                            buf = io.BytesIO()
+                            Image.fromarray(
+                                _declutter_mod.cv2_bgr_to_rgb(cleaned)).save(
+                                buf, "JPEG", quality=95)
+                            work_raw = buf.getvalue()
+                    if n_res:
+                        _log(f"VLM 殘留補刀 {n_res} 項完成")
+
+                clean_note = "·".join(f"{n}{lab}" for lab, n in labels.items())
+                _log(f"雜物移除(依大眾需求): {clean_note} | subject_people={is_about_people} types={clutter_types}")
+            else:
+                _reason = getattr(_declutter_mod, "last_error", "") or "目標過大/人多保留"
+                _log(f"⚠ 未移除雜物：{_reason} | subject_people={is_about_people} types={clutter_types}")
+                if aggressive_people:
+                    # 誠實回報：不要把「只有調色」假裝成「已去人」
+                    clean_note = (clean_note + "\n" if clean_note else "") + \
+                        f"⚠ 自動去人沒成功（{_reason}），這版只有調色，請回報我再修"
+        except Exception as e:
+            import traceback
+            _log(f"⚠ 雜物移除異常: {e}\n{traceback.format_exc()}")
+            if aggressive_people:
+                clean_note = (clean_note + "\n" if clean_note else "") + \
+                    f"⚠ 自動去人流程異常（{e}），這版只有調色"
+    # 4) 📐 廣角失真校正（由 VLM 判定有失真才跑；移除人物後跳過避免建築扭曲）
+    did_person_removal = bool(locals().get('removed')) and any((f.get('label') == '路人' or f.get('cls') == 0) for f in (locals().get('removed') or []))
+    if scene and scene["wide_angle"] and not did_person_removal:
+        try:
+            import undistort
+            bgr = undistort_bgr_from_bytes(work_raw)
+            fixed, k1 = undistort.correct_barrel(bgr)
+            if fixed is not None:
+                work_raw = bytes_from_bgr(fixed)
+                clean_note = (clean_note + "\n" if clean_note else "") + \
+                    f"📐 廣角失真已校正（k1={k1:.2f}）"
+                _log(f"失真校正完成 k1={k1:.3f}")
+            else:
+                _log("失真不明顯，跳過校正")
+        except Exception as e:
+            _log(f"失真校正異常: {e}")
+
+    # 4.5) 地平線/水平線自動調正（僅有人像/動物/室內不動；去人後避免建築扭曲）
+    did_person_removal = bool(locals().get('removed')) and any((f.get('label') == '路人' or f.get('cls') == 0) for f in (locals().get('removed') or []))
+    if scene and scene.get("has_horizon") and not scene["is_about_people"] and not did_person_removal:
+        try:
+            import undistort
+            bgr = undistort_bgr_from_bytes(work_raw)
+            fixed, ang = undistort.straighten(bgr)
+            if fixed is not None:
+                work_raw = bytes_from_bgr(fixed)
+                clean_note = (clean_note + "\n" if clean_note else "") + \
+                    f"🧭 已自動調正（{ang:+.1f}°）"
+                _log(f"水平調正 {ang:+.2f}°")
+            else:
+                _log(f"調正檢查: {'拒判（一致性不足）' if ang is None else f'{ang:+.1f}° 未達門檻'}")
+        except Exception as e:
+            _log(f"調正流程異常: {e}")
+
+    # 5) B5：需要時先跑 Real-ESRGAN 修復（模糊/噪點/低畫質）
+    if s0.get("sharpness", 100) < 55 or s0.get("noise", 100) < 45:
+        _log("觸發 AI 超解析修復（sharpness/noise 偏低）…")
+        sr = polish.sr_restore(raw)
+        if sr:
+            work_raw = sr
+            sr_used = True
+            _log(f"超解析完成（{len(raw)} → {len(sr)} bytes）")
+        else:
+            _log("超解析失敗或無執行檔，跳過")
+
+    # 5.5) 舊智慧裁切已移除（2026-12-13）：裁切改由 2.5 的 qwen 構圖裁切在
+    #      「干擾移除之前」執行（Muse 09:37：先裁→再移除→再調色），避免二次裁切。
+
+    # 3) B4：三風格競賽 — 一律輸出最佳修圖版（原圖不參賽；分數低於原圖仍輸出）
+    base = polish.polish_image(work_raw, feedback=s0, strength=2)
+    if base is None:
+        return {"failed": "這張圖我處理不了（可能不是 JPEG/PNG）。換一張試試？"}
+
+    best_bytes, best_s1, best_style, best_cand = None, None, "", -1
+    best_polished = -1  # 修圖版最高分
+    natural = None      # (bytes, s1, cand) 自然版
+    # 好照片（無弱項）直接只走自然版——沒病不吃藥，也省 2 次評分
+    style_list = ["自然"] if not s0.get("weak") else list(polish.STYLES)
+    for style_name in style_list:
+        fixed = polish.apply_style(base, style_name)
+        if fixed is None:
+            _log(f"風格 [{style_name}] 套用失敗，跳過")
+            continue
+        _log(f"風格 [{style_name}] 產生 ({len(fixed)} bytes)，評分中…")
+        with _ollama_lock:
+            s1 = scoring.analyze_photo(fixed, model=MODEL)
+        _log(f"風格 [{style_name}] 分析: {s1}")
+        cand = s1["total"] if s1 else -1
+        if cand > best_polished:
+            best_polished = cand
+        if style_name == "自然" and cand >= 0:
+            natural = (fixed, s1, cand)
+        if cand >= 0 and (best_bytes is None or cand > best_cand):
+            best_bytes, best_s1, best_style, best_cand = fixed, s1, style_name, cand
+
+    if best_bytes is None:
+        # 評分服務全掛 → 至少輸出自然版（無條件修圖原則）
+        best_bytes, best_s1, best_style, best_cand = base, None, "自然", -1
+
+    # 克制規則：沒有風格「明顯」贏過自然版（差距<3分）→ 選自然版。
+    # 修圖過頭比修得不夠更傷大眾審美。
+    if (best_style != "自然" and natural is not None
+            and best_cand - natural[2] < 3):
+        _log(f"克制規則：{best_style} 只贏自然版 {best_cand - natural[2]} 分 → 改選自然版")
+        best_bytes, best_s1, best_style, best_cand = natural[0], natural[1], "自然", natural[2]
+
+    name = _save_output(message_id, best_bytes, raw_bytes=raw)
+    gained = best_cand - s0["total"] if best_cand >= 0 else 0
+
+    # 🔆 輸出把關：成品偏暗 → 自動二次提亮（用戶回饋 #9）
+    qc_fixed, lum0, lum1 = polish.qc_brightness(best_bytes)
+    qc_note = ""
+    if qc_fixed is not None:
+        best_bytes = qc_fixed
+        name = _save_output(message_id, best_bytes, raw_bytes=raw)
+        qc_note = f"🔆 自動把關：偵測偏暗 → 已二次提亮"
+        _log(f"把關提亮: lum {lum0:.3f} → {lum1:.3f}")
+    else:
+        _log(f"把關檢查: lum {lum0:.3f} ✓")
+
+    dims0 = _fmt_dims(s0)
+    dims1 = _fmt_dims(best_s1) if best_s1 else "（略）"
+
+    arrow = "↑" if gained > 0 else ("→" if gained == 0 else "↓")
+    if gained > 0:
+        verdict = "大眾緣提升了 %d 分 📈" % gained
+    elif gained == 0:
+        verdict = "分數持平，但質感已優化。"
+    else:
+        verdict = "原圖分數較高，已照你的要求輸出修圖版供比較 📝"
+
+    style_note = f"勝出風格：{best_style}" + ("＋AI超解析 ✨" if sr_used else "")
+
+    text = (
+        f"📸 攝影眼評析\n"
+        f"原圖 {s0['total']} 分 — {s0['reasons']}\n"
+        f"　維度：{dims0}\n"
+        f"✨ 修圖後 {best_cand} 分 {arrow}\n"
+        f"　維度：{dims1}\n"
+        + (f"{clean_note}\n" if clean_note else "")
+        + (f"{qc_note}\n" if qc_note else "") +
+        f"{style_note}\n"
+        f"{verdict}"
+    )
+
+    # 批次摘要行（多張時用，一行一張）
+    compact = f"{s0['total']}→{best_cand}{arrow}（{best_style}）"
+    notes = [clean_note, qc_note]
+    note_short = []
+    if clean_note:
+        if "個路人" in clean_note or "個車輛" in clean_note:
+            note_short.append("🧹已清場")
+        if "順手移除" in clean_note:
+            note_short.append("🧹含雜物")
+    if qc_note:
+        note_short.append("🔆已提亮")
+    if note_short:
+        compact += "｜" + "、".join(note_short)
+
+    return {
+        "failed": None,
+        "text": text,
+        "compact": compact,
+        "orig_total": s0["total"],
+        "final_total": best_cand,
+        "image_url": f"{public_base_url()}/files/{name}",
+    }
+
+
+def _fmt_dims(s: dict) -> str:
+    return (f"曝光{s['exposure']} 色彩{s['color']} 構圖{s['composition']} "
+            f"清晰{s['sharpness']} 吸睛{s['appeal']}")
+
+
+def _save_output(message_id: str, data: bytes, raw_bytes: bytes | None = None) -> str:
+    name = f"line_{message_id}_fixed.jpg"
+    (OUT_DIR / name).write_bytes(data)
+    # 保存原圖（給 /admin/recent 對照；只在首次存在時不覆蓋）
+    if raw_bytes:
+        orig = OUT_DIR / f"line_{message_id}_orig.jpg"
+        if not orig.exists():
+            orig.write_bytes(raw_bytes)
+    return name
+
+
+def undistort_bgr_from_bytes(data: bytes) -> "np.ndarray":
+    return np.asarray(Image.open(io.BytesIO(data)).convert("RGB"))[:, :, ::-1].copy()
+
+
+def bytes_from_bgr(bgr: "np.ndarray") -> bytes:
+    import cv2
+    ok, buf = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, 95])
+    return buf.tobytes()
+
+
+# ---------------------------------------------------------------------------
+# FastAPI — LINE webhook
+# ---------------------------------------------------------------------------
+app = FastAPI(title="攝影眼 Photography Eye", version="2.0-rebuild")
+
+
+_ai_stack_cache = None
+
+
+def _ai_stack_status() -> dict:
+    """偵測 YOLO/CUDA/SDXL 是否可用（避免又用錯 python 環境靜默降級）。"""
+    global _ai_stack_cache
+    if _ai_stack_cache is not None:
+        return _ai_stack_cache
+    import sys as _sys
+    info: dict = {"python": _sys.executable}
+    try:
+        import torch
+        info["torch"] = torch.__version__
+        info["cuda"] = bool(torch.cuda.is_available())
+    except Exception:
+        info["torch"] = None
+        info["cuda"] = False
+    try:
+        import ultralytics
+        info["yolo"] = ultralytics.__version__
+    except Exception:
+        info["yolo"] = None
+    try:
+        import diffusers
+        info["diffusers"] = diffusers.__version__
+    except Exception:
+        info["diffusers"] = None
+    info["declutter_ready"] = bool(info.get("yolo") and info.get("cuda"))
+    _ai_stack_cache = info
+    return info
+
+
+@app.get("/health")
+def health():
+    quota = None
+    try:
+        q = requests.get(f"{LINE_API}/message/quota", headers=line_headers(),
+                         timeout=8).json()
+        c = requests.get(f"{LINE_API}/message/quota/consumption",
+                         headers=line_headers(), timeout=8).json()
+        quota = {"monthly": q.get("value"), "used": c.get("totalUsage")}
+    except Exception:
+        pass
+    return {
+        "ok": True,
+        "service": "photography-eye",
+        "env_ready": bool(CHANNEL_SECRET and CHANNEL_ACCESS_TOKEN),
+        "public_base": public_base_url(),
+        "webhook_url": (public_base_url() + "/callback") if public_base_url() else "",
+        "model": MODEL,
+        "ai_stack": _ai_stack_status(),
+        "out_files": len(list(OUT_DIR.glob("*.jpg"))),
+        "quota": quota,
+    }
+
+
+@app.get("/feedback")
+def feedback_endpoint(since: int = 0):
+    """AI feedback loop: ?since=N returns new feedback after N."""
+    items, total = load_feedback(since)
+    return {"total": total, "items": items}
+
+
+@app.post("/admin/feedback")
+async def admin_feedback(request: Request, key: str = ""):
+    """Muse 直接下指令：寫入與 LINE 文字完全相同的 feedback 佇列（userId=muse）。
+
+    POST /admin/feedback?key=<ADMIN_KEY>  body: {"text": "指令內容"}
+    key 不對回 403。opencode 的 90 秒輪詢讀到後會執行，行為與 LINE 文字一致。
+    """
+    if not ADMIN_KEY or not hmac.compare_digest(key, ADMIN_KEY):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"error": "invalid json"}, status_code=400)
+    text = str((body or {}).get("text", "")).strip()
+    if not text:
+        return JSONResponse({"error": "text is required"}, status_code=400)
+    record_feedback("muse", text)
+    _log(f"收到 Muse 指令（admin 端點）：{text[:80]}")
+    items, total = load_feedback()
+    return {"ok": True, "queued": True, "userId": "muse", "total": total}
+
+
+@app.get("/admin/recent")
+def admin_recent(key: str = ""):
+    import html as _html
+    if not ADMIN_KEY or not hmac.compare_digest(key, ADMIN_KEY):
+        return Response("forbidden", status_code=403, media_type="text/plain; charset=utf-8")
+    fixed = sorted(
+        (p for p in OUT_DIR.glob("line_*_fixed.jpg")),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )[:30]
+    cards = []
+    for p in fixed:
+        orig = OUT_DIR / p.name.replace("_fixed.jpg", "_orig.jpg")
+        mask = OUT_DIR / p.name.replace("_fixed.jpg", "_mask.png")
+        when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(p.stat().st_mtime))
+        orig_html = (
+            f'<figure><img loading="lazy" src="/files/{_html.escape(orig.name)}">'
+            f'<figcaption>原圖</figcaption></figure>'
+            if orig.is_file() else
+            '<figure><div class="noimg">（此張為功能上線前的舊紀錄，無原圖）</div>'
+            '<figcaption>原圖</figcaption></figure>'
+        )
+        mask_html = (
+            f'<figure class="maskfig"><a href="/files/{_html.escape(mask.name)}" target="_blank">'
+            f'<img loading="lazy" src="/files/{_html.escape(mask.name)}"></a>'
+            f'<figcaption>遮罩</figcaption></figure>'
+            if mask.is_file() else ""
+        )
+        cards.append(
+            f'<section class="card">'
+            f'<div class="meta"><b>{_html.escape(when)}</b>'
+            f'<span class="name">{_html.escape(p.name)}</span></div>'
+            f'<div class="pair">{orig_html}'
+            f'<figure><a href="/files/{_html.escape(p.name)}" target="_blank">'
+            f'<img loading="lazy" src="/files/{_html.escape(p.name)}"></a>'
+            f'<figcaption>成品</figcaption></figure></div>{mask_html}</section>'
+        )
+    body = "".join(cards) or "<p class='empty'>還沒有修過的照片。</p>"
+    html_doc = f"""<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>攝影眼後台 - 最近修圖</title>
+<style>
+  body{{font-family:system-ui,-apple-system,"Noto Sans TC","Microsoft JhengHei",sans-serif;background:#111;color:#eee;margin:16px;}}
+  h1{{font-size:22px;margin:0 0 6px;}} .sub{{color:#aaa;margin:0 0 16px;font-size:13px;}}
+  .card{{background:#1b1b1b;border:1px solid #333;border-radius:10px;padding:12px;margin:0 0 16px;}}
+  .meta{{display:flex;gap:12px;align-items:baseline;flex-wrap:wrap;margin-bottom:8px;}}
+  .meta .name{{color:#888;font-size:12px;word-break:break-all;}}
+  .pair{{display:grid;grid-template-columns:1fr 1fr;gap:10px;}}
+  .maskfig{{margin-top:10px;opacity:0.9;}}
+  figure{{margin:0;}}
+  img{{width:100%;height:auto;border-radius:8px;display:block;background:#000;}}
+  figcaption{{text-align:center;color:#bbb;font-size:13px;margin-top:6px;}}
+  .noimg{{min-height:180px;display:flex;align-items:center;justify-content:center;color:#888;background:#0a0a0a;border-radius:8px;padding:16px;text-align:center;}}
+  .empty{{color:#aaa;}}
+  @media (max-width:700px){{.pair{{grid-template-columns:1fr;}}}}
+</style>
+</head>
+<body>
+  <h1>攝影眼後台：最近修圖</h1>
+  <p class="sub">顯示最近 {len(fixed)} 張（上限 30 張）· 原圖 / 成品並排 · 新的在最上面</p>
+  {body}
+</body>
+</html>"""
+    return Response(html_doc, media_type="text/html; charset=utf-8")
+
+@app.get("/files/{name}")
+def files(name: str):
+    # 只允許 out/ 裡的 jpg/png，防路徑穿越
+    safe = Path(name).name
+    path = OUT_DIR / safe
+    if safe.endswith(".jpg"):
+        media = "image/jpeg"
+    elif safe.endswith(".png"):
+        media = "image/png"
+    else:
+        return JSONResponse({"error": "not found"}, status_code=404)
+    if not path.exists():
+        return JSONResponse({"error": "not found"}, status_code=404)
+    return Response(path.read_bytes(), media_type=media,
+                    headers={"Cache-Control": "public, max-age=86400"})
+
+
+# ---------------------------------------------------------------------------
+# 批次處理：3 秒窗口收集多張照片 → 一次處理 → 一次回覆（省免費額度）
+# ---------------------------------------------------------------------------
+_batch_buffer: dict[str, dict] = {}   # user_id → {"photos": [...], "timer": Timer}
+_batch_lock = threading.Lock()
+BATCH_WINDOW_SEC = 3.0
+BATCH_MAX = 10
+_CIRCLED = "①②③④⑤⑥⑦⑧⑨⑩"
+
+
+def _queue_photo(user_id: str, reply_token: str, msg_id: str) -> None:
+    """把照片排進批次的 3 秒收集窗。"""
+    with _batch_lock:
+        entry = _batch_buffer.get(user_id)
+        if entry is None:
+            entry = {"photos": [], "reply_token": reply_token}
+            _batch_buffer[user_id] = entry
+            timer = threading.Timer(BATCH_WINDOW_SEC, _dispatch_batch,
+                                    args=(user_id,))
+            entry["timer"] = timer
+            timer.start()
+        entry["photos"].append({"msg_id": msg_id,
+                                 "reply_token": reply_token})
+        # 收滿就提前開跑，不用等窗口
+        if len(entry["photos"]) >= BATCH_MAX:
+            try:
+                entry["timer"].cancel()
+            except Exception:
+                pass
+            _dispatch_batch(user_id)
+
+
+def _dispatch_batch(user_id: str) -> None:
+    with _batch_lock:
+        entry = _batch_buffer.pop(user_id, None)
+    if not entry or not entry["photos"]:
+        return
+    photos = entry["photos"]
+    reply_token = entry["reply_token"]
+    n = len(photos)
+
+    if n == 1:
+        ack = "收到！攝影眼正在評析與智慧修圖，約需 30-90 秒 👀"
+    else:
+        ack = (f"收到 {n} 張 📸 批次處理中（約 {min(n * 40, 300)} 秒），"
+               f"一次回覆省額度 👀")
+    reply_text(reply_token, ack)
+
+    import threading as _th
+    _th.Thread(target=_run_batch, args=(user_id, reply_token, photos),
+               daemon=True).start()
+
+
+def _run_batch(user_id: str, reply_token: str, photos: list) -> None:
+    """批次執行：逐張跑管線 → 組合一次回覆。"""
+    n = len(photos)
+    lines = []
+    image_urls = []
+    for i, ph in enumerate(photos):
+        try:
+            res = process_photo(user_id, ph["msg_id"])
+        except Exception as e:
+            res = {"failed": f"處理異常: {e}"}
+        if res.get("failed"):
+            tag = f"{_CIRCLED[i]} " if n > 1 else ""
+            lines.append(f"{tag}❌ {res['failed']}")
+            continue
+        if n == 1:
+            lines.append(res["text"])
+        else:
+            lines.append(f"{_CIRCLED[i]} {res['compact']}")
+        if res.get("image_url"):
+            image_urls.append(res["image_url"])
+
+    if n == 1:
+        text = lines[0] if lines else "處理失敗"
+    else:
+        text = "📸 批次結果\n" + "\n".join(lines)
+
+    send_batch(user_id, reply_token, text, image_urls)
+
+
+def send_batch(user_id: str, reply_token: str, text: str,
+               image_urls: list) -> None:
+    """一次送出：text + 最多 4 張圖用 reply，超過的用 push 補。"""
+    first_chunk = [{"type": "text", "text": text}] + [
+        {"type": "image", "originalContentUrl": u, "previewImageUrl": u}
+        for u in image_urls[:4]]
+    try:
+        r = requests.post(
+            f"{LINE_API}/message/reply", headers=line_headers(),
+            json={"replyToken": reply_token, "messages": first_chunk},
+            timeout=15)
+        if r.status_code == 200:
+            _log(f"批次回覆送出 ✅（{len(first_chunk)} 則）")
+            if len(image_urls) > 4:
+                _push_images(user_id, image_urls[4:])
+            return
+        _log(f"批次 reply 失敗 {r.status_code}: {r.text[:150]} → 改 push")
+    except requests.RequestException as e:
+        _log(f"批次 reply 例外: {e} → 改 push")
+    # reply 過期 → 全部用 push
+    all_msgs = [{"type": "text", "text": text}] + [
+        {"type": "image", "originalContentUrl": u, "previewImageUrl": u}
+        for u in image_urls]
+    for i in range(0, len(all_msgs), 5):
+        try:
+            r = requests.post(
+                f"{LINE_API}/message/push", headers=line_headers(),
+                json={"to": user_id, "messages": all_msgs[i:i + 5]},
+                timeout=15)
+            _log(f"push {i//5}: {r.status_code}")
+        except requests.RequestException as e:
+            _log(f"push 例外: {e}")
+
+
+def _push_images(user_id: str, urls: list) -> None:
+    msgs = [{"type": "image", "originalContentUrl": u, "previewImageUrl": u}
+            for u in urls]
+    for i in range(0, len(msgs), 5):
+        try:
+            requests.post(f"{LINE_API}/message/push", headers=line_headers(),
+                          json={"to": user_id, "messages": msgs[i:i + 5]},
+                          timeout=15)
+        except requests.RequestException:
+            pass
+
+
+@app.post("/webhook")
+@app.post("/callback")
+async def callback(request: Request, background: BackgroundTasks):
+    body = await request.body()
+    sig = request.headers.get("X-Line-Signature", "")
+    global _seen_base_url
+    host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or "").strip()
+    if host and not host.startswith(("localhost", "127.")) and not PUBLIC_BASE:
+        _seen_base_url = f"https://{host}" 
+
+    _sig_ok = True
+    if CHANNEL_SECRET:
+        # LINE 的 X-Line-Signature 是 Base64(HMAC-SHA256(secret, body))
+        expected = base64.b64encode(
+            hmac.new(CHANNEL_SECRET.encode(), body, hashlib.sha256).digest()
+        ).decode()
+        # hmac.compare_digest 吃 bytes
+        if not hmac.compare_digest(expected.encode(), sig.encode()):
+            _sig_ok = False
+            # ---- 診斷：簽章失敗時記下 destination，找出請求屬於哪個頻道 ----
+            try:
+                _b = json.loads(body)
+                dest = _b.get("destination", "?")
+                ev_types = [e.get("type", "?") for e in _b.get("events", [])][:3]
+                print(f"[攝影眼] 簽章不符 403 — destination={dest} events={ev_types} "
+                      f"sig_recv={sig[:12]}… body={len(body)}B", flush=True)
+            except Exception:
+                pass
+            return JSONResponse({"error": "bad signature"}, status_code=403)
+
+    try:
+        events = json.loads(body).get("events", [])
+    except json.JSONDecodeError:
+        return JSONResponse({"error": "bad body"}, status_code=400)
+
+    for ev in events:
+        etype = ev.get("type", "")
+        reply_token = ev.get("replyToken", "")
+        source = ev.get("source", {}) or {}
+        user_id = source.get("userId", "") or ""
+        msg = ev.get("message", {}) or {}
+        msg_id = msg.get("id", "") or ev.get("webhookEventId", str(uuid.uuid4()))
+
+        if user_id:
+            try:
+                (OUT_DIR / "last_user.txt").write_text(user_id, encoding="utf-8")
+            except Exception:
+                pass
+
+        if etype == "message":
+            mtype = msg.get("type", "")
+            if mtype == "image" and mark_seen(msg_id):
+                _log(f"收到照片事件 msg={msg_id}，排入批次")
+                _queue_photo(user_id, reply_token, msg_id)
+            elif mtype == "text" and mark_seen(msg_id):
+                text = msg.get("text", "") or ""
+                _log(f"收到文字回饋: {text[:200]}")
+                record_feedback(user_id, text)
+                reply_text(reply_token,
+                           "收到你的回饋 📝 AI 師傅會盡快調整，改好馬上回報！")
+        elif etype == "follow":
+            _log(f"新好友加入: {user_id[:10]}…")
+            reply_text(reply_token, WELCOME_TEXT)
+
+    return JSONResponse({"ok": True})
+
+
+WELCOME_TEXT = (
+    "嗨！我是攝影眼 👀\n"
+    "把照片傳給我，我會：\n"
+    "1️⃣ 大眾審美評分（0-100）\n"
+    "2️⃣ 自動清場（路人車輛雜物）＋裁切＋大眾風修圖\n"
+    "3️⃣ 回傳評分對比＋修好的照片 ✨\n"
+    "💡 一次可以連傳多張，批次處理一次回覆，省免費額度！"
+)
+
+HELP_TEXT = (
+    "📷 直接傳照片給我就對了！\n"
+    "評分 → 清場 → 裁切 → 修圖 → 回傳。\n"
+    "💡 一次傳多張可以批次處理（省 LINE 免費額度）。"
+)
+
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="127.0.0.1", port=PORT)

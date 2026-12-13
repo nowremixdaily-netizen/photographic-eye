@@ -1,0 +1,381 @@
+# -*- coding: utf-8 -*-
+"""攝影眼 — 照片修圖模組 v2
+
+對症下藥（B1）：根據評分回饋的弱項維度，動態調整各運算的力道。
+新增：
+  B2 曝光自動校正 — 依平均亮度 gamma 拉到目標區間
+  B3 vibrance 飽和（低飽和像素補多、高飽和保護、膚色保護）
+     + 色彩氛圍保護（夕陽/暖色調場景不自動白平衡破壞意境）
+
+管線順序：
+  EXIF 校正 → 噪點抑制(必要時) → 氛圍感知白平衡 → 曝光 gamma 校正
+  → 色階拉伸 → CLAHE → vibrance → 銳化
+"""
+from __future__ import annotations
+
+import io
+from pathlib import Path
+from typing import Optional
+
+import cv2
+import numpy as np
+from PIL import Image, ImageOps
+
+# ---------------------------------------------------------------- 讀入
+def _load_bgr(image_bytes: bytes) -> np.ndarray:
+    pil = ImageOps.exif_transpose(Image.open(io.BytesIO(image_bytes)))
+    rgb = np.asarray(pil.convert("RGB"))
+    return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+
+
+# ---------------------------------------------------------------- 基礎運算
+def _gray_world_wb(bgr: np.ndarray, gain: float = 1.0) -> np.ndarray:
+    """灰世界白平衡。gain=0 不做、1 全做、中間值做部分校正（氛圍保護）。"""
+    if gain <= 0.02:
+        return bgr
+    f = bgr.astype(np.float64)
+    means = f.reshape(-1, 3).mean(axis=0)
+    gray = means.mean()
+    if gray <= 1e-6:
+        return bgr
+    raw_gains = gray / np.maximum(means, 1e-3)
+    full = np.clip(raw_gains, 0.5, 2.0).reshape(1, 1, 3)
+    neutral = np.array([1.0, 1.0, 1.0]).reshape(1, 1, 3)
+    g = full * gain + neutral * (1.0 - gain)  # 增益插值
+    return np.clip(f * g, 0, 255).astype(np.uint8)
+
+
+def _auto_exposure(bgr: np.ndarray, strength: float,
+                   target: float = 0.48,
+                   gamma_lo: float = 0.55, gamma_hi: float = 1.9) -> np.ndarray:
+    """B2：量測平均亮度，gamma 拉到目標區間，保護高光不爆。"""
+    lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)
+    mean_l = float(lab[:, :, 0].mean()) / 255.0  # 0~1
+    if 0.42 <= mean_l <= 0.56:  # 已健康 → 不動
+        return bgr
+    eps = 1e-4
+    gamma = np.log(max(target, eps)) / np.log(max(mean_l, eps))
+    gamma = float(np.clip(gamma, gamma_lo, gamma_hi)) * (1.0 + 0.25 * (strength - 1.0))
+    # 修正方向：new = old^gamma（gamma<1 提亮、>1 壓暗）
+    # 舊版的 x^(1/gamma) 是反的——暗照愈救愈暗（2026-12-10 修正）
+    lut = (np.linspace(0, 1, 256) ** max(gamma, 1e-3) * 255).astype(np.uint8)
+    lab[:, :, 0] = cv2.LUT(lab[:, :, 0], lut)
+    return cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)
+
+
+def _levels_stretch(bgr: np.ndarray, lo_p: float, hi_p: float) -> np.ndarray:
+    out = bgr.astype(np.float64)
+    for c in range(3):
+        ch = out[:, :, c]
+        lo, hi = np.percentile(ch, lo_p), np.percentile(ch, hi_p)
+        if hi - lo < 1:
+            continue
+        out[:, :, c] = np.clip((ch - lo) * (255.0 / (hi - lo)), 0, 255)
+    return out.astype(np.uint8)
+
+
+def _clahe_l(bgr: np.ndarray, clip: float) -> np.ndarray:
+    lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)
+    l, a, b = cv2.split(lab)
+    l = cv2.createCLAHE(clipLimit=float(np.clip(clip, 0.8, 4.0)),
+                        tileGridSize=(8, 8)).apply(l)
+    return cv2.cvtColor(cv2.merge((l, a, b)), cv2.COLOR_LAB2BGR)
+
+
+def _vibrance(bgr: np.ndarray, scale: float) -> np.ndarray:
+    """B3：低飽和像素補多、高飽和保護 + 膚色區域半量保護。
+
+    膚色保護 = 增量減半（1 + Δ*0.5），不是整體 boost 乘 0.5
+    （後者會把 boost 壓到 <1 → 反而去飽和 → 變灰，2026-12-10 修正）。
+    """
+    if scale <= 0.01:
+        return bgr
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV).astype(np.float64)
+    s = hsv[:, :, 1]
+    # 低飽和的加得多（(255-S)/255 權重）、已經很飽的幾乎不動
+    # 膚色（含暖色燈光誤判）只吃一半「增量」，永遠不會低於 1.0
+    skin = _skin_mask(bgr)
+    delta = (scale - 1.0) * ((255.0 - s) / 255.0) * (1.0 - 0.5 * skin)
+    hsv[:, :, 1] = np.clip(s * (1.0 + delta), 0, 255)
+    return cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2BGR)
+
+
+def _soft_highlights(bgr: np.ndarray, knee: float = 0.88) -> np.ndarray:
+    """高光柔壓（Muse ig01 天空死白修正）：>knee 的亮部軟壓縮，
+    把死白 255 拉回 ~245 附近保留雲層細節；中暗部完全不動（無 HDR 味）。"""
+    x = bgr.astype(np.float64) / 255.0
+    # 軟肩：y = x (x<=knee)；y = knee + (1-knee)*(1-exp(-(x-knee)/(1-knee)))
+    over = np.maximum(x - knee, 0.0)
+    y = np.where(x <= knee, x,
+                 knee + (1.0 - knee) * (1.0 - np.exp(-over / max(1e-6, 1.0 - knee))))
+    return np.clip(y * 255.0, 0, 255).astype(np.uint8)
+
+
+def _sky_tone(bgr: np.ndarray) -> np.ndarray:
+    """天空壓色（Muse v9 #6）：近白低飽和亮部（死白天空）→ 淡藍灰帶層次。
+    只作用 V>230 且 S<45 的像素（BGR: 藍通道=0 加強、紅通道=2 微降），其餘不動。"""
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_HSV).astype(np.float64)
+    m = (hsv[:, :, 2] > 230) & (hsv[:, :, 1] < 45)
+    if m.sum() < 200:
+        return bgr
+    out = bgr.astype(np.float64)
+    out[m, 0] = np.clip(out[m, 0] * 1.07 + 4, 0, 255)   # B 藍 ↑
+    out[m, 2] = np.clip(out[m, 2] * 0.97, 0, 255)       # R 微降
+    return out.astype(np.uint8)
+
+
+def _unsharp(bgr: np.ndarray, amount: float, radius: int = 3) -> np.ndarray:
+    blur = cv2.GaussianBlur(bgr, (0, 0), radius)
+    return cv2.addWeighted(bgr, 1 + amount, blur, -amount, 0)
+
+
+def _denoise(bgr: np.ndarray, h: float = 6.0) -> np.ndarray:
+    """噪點抑制（只在技術評審說髒的時候用，避免糊掉細節）。"""
+    return cv2.fastNlMeansDenoisingColored(bgr, None, h, h, 7, 21)
+
+
+# ---------------------------------------------------------------- B4 風格
+def _skin_mask(bgr: np.ndarray) -> np.ndarray:
+    ycrcb = cv2.cvtColor(bgr, cv2.COLOR_BGR2YCrCb)
+    return ((ycrcb[:, :, 1] > 135) & (ycrcb[:, :, 1] < 180) &
+            (ycrcb[:, :, 2] > 85) & (ycrcb[:, :, 2] < 135) &
+            (ycrcb[:, :, 0] > 60)).astype(np.float64)
+
+
+def _s_curve(bgr: np.ndarray, contrast: float) -> np.ndarray:
+    """溫和的 S 曲線（亮部微提、暗部微壓）。"""
+    lut = np.linspace(0, 1, 256)
+    lut = 0.5 + (lut - 0.5) * (1 + contrast)
+    lut = np.clip(lut, 0, 1) * 255
+    return cv2.LUT(bgr, lut.astype(np.uint8))
+
+
+def _style_vivid(bgr: np.ndarray) -> np.ndarray:
+    """鮮豔版（收斂版）：溫和 vibrance + 輕對比。寧可不足，不要過頭。"""
+    out = _vibrance(bgr, scale=1.28)
+    out = _s_curve(out, contrast=0.07)
+    hsv = cv2.cvtColor(out, cv2.COLOR_BGR2HSV).astype(np.float64)
+    hsv[:, :, 2] = np.clip(hsv[:, :, 2] * 1.02 + 2, 0, 255)  # 微亮
+    return cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2BGR)
+
+
+def _style_cinema(bgr: np.ndarray) -> np.ndarray:
+    """電影感版（收斂版）：輕 teal-orange 調色（膚色保護）。"""
+    f = bgr.astype(np.float32)
+    b, g, r = f[:, :, 0], f[:, :, 1], f[:, :, 2]
+    lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
+    shadow_w = np.clip(1.0 - lum * 1.5, 0, 1)   # 暗部權重
+    high_w = np.clip(lum * 1.5 - 0.45, 0, 1)   # 亮部權重
+    skin = _skin_mask(bgr).astype(np.float32)
+    tint_scale = (1.0 - 0.6 * skin)            # 膚色只吃 40% 調色
+    b = b + 7 * shadow_w * tint_scale          # 暗部 → teal
+    r = r + 10 * high_w * tint_scale           # 亮部 → 暖
+    g = g + 2 * high_w * tint_scale
+    out = np.stack([b, g, r], axis=2)
+    # 輕微降飽和（電影感中間調沉穩）
+    out_u8 = np.clip(out, 0, 255).astype(np.uint8)
+    hsv = cv2.cvtColor(out_u8, cv2.COLOR_BGR2HSV).astype(np.float64)
+    sat_scale = 0.96 + 0.04 * lum  # (h, w)
+    hsv[:, :, 1] = np.clip(hsv[:, :, 1] * sat_scale, 0, 255)
+    out = cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2BGR)
+    return _s_curve(out, contrast=0.08)
+
+
+STYLES = {
+    "自然": lambda img: img,
+    "鮮豔": _style_vivid,
+    "電影感": _style_cinema,
+}
+
+
+def apply_style(jpeg_bytes: bytes, style_name: str) -> Optional[bytes]:
+    """把已修好的照片套上指定風格，回傳 JPEG bytes。'自然' 原樣回傳。"""
+    if style_name == "自然":
+        return jpeg_bytes
+    fn = STYLES.get(style_name)
+    if fn is None:
+        return None
+    try:
+        out = fn(_load_bgr(jpeg_bytes))
+        ok, buf = cv2.imencode(".jpg", out, [cv2.IMWRITE_JPEG_QUALITY, 92])
+        return buf.tobytes() if ok else None
+    except Exception:
+        return None
+
+
+def qc_brightness(jpeg_bytes: bytes,
+                  min_lum: float = 0.36,
+                  target: float = 0.42) -> tuple[Optional[bytes], float, float]:
+    """輸出把關：量測成品亮度，偏暗就二次提亮。
+
+    回傳 (新JPEG或None(不需提亮), 提亮前亮度, 提亮後亮度)。
+    """
+    try:
+        bgr = _load_bgr(jpeg_bytes)
+        lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)
+        lum = float(lab[:, :, 0].mean()) / 255.0
+        if lum >= min_lum:
+            return None, lum, lum
+        lifted = _auto_exposure(bgr, strength=1.0, target=target,
+                                gamma_lo=0.75, gamma_hi=1.5)
+        lab2 = cv2.cvtColor(lifted, cv2.COLOR_BGR2LAB)
+        lum2 = float(lab2[:, :, 0].mean()) / 255.0
+        ok, buf = cv2.imencode(".jpg", lifted, [cv2.IMWRITE_JPEG_QUALITY, 92])
+        if not ok:
+            return None, lum, lum
+        return buf.tobytes(), lum, lum2
+    except Exception:
+        return None, -1.0, -1.0
+
+
+# ---------------------------------------------------------------- B5 AI 超解析
+_TOOLS_DIR = Path(__file__).resolve().parent / "tools"
+_SR_EXE = _TOOLS_DIR / "realesrgan-ncnn-vulkan.exe"
+_SR_MODEL = "realesrgan-x4plus"
+
+
+def sr_restore(image_bytes: bytes, max_side: int = 2048) -> Optional[bytes]:
+    """Real-ESRGAN 超解析修復（ncnn-vulkan，走 GPU）。
+
+    4 倍超解析後縮回 max_side，兼具：雜訊/壓縮劣化移除、細節重建、銳利度。
+    執行檔不存在時回傳 None（優雅降級）。
+    """
+    import subprocess
+    import tempfile
+
+    if not _SR_EXE.exists():
+        return None
+    try:
+        with tempfile.TemporaryDirectory(prefix="pe_sr_") as td:
+            in_path = Path(td) / "in.png"
+            out_path = Path(td) / "out.png"
+            Image.open(io.BytesIO(image_bytes)).convert("RGB").save(in_path, "PNG")
+            subprocess.run(
+                [str(_SR_EXE), "-i", str(in_path), "-o", str(out_path),
+                 "-n", _SR_MODEL, "-m", "models"],
+                cwd=str(_TOOLS_DIR), timeout=120,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                check=True,
+            )
+            if not out_path.exists():
+                return None
+            bgr = cv2.imdecode(np.fromfile(out_path, dtype=np.uint8), cv2.IMREAD_COLOR)
+        h, w = bgr.shape[:2]
+        if max(h, w) > max_side:
+            ratio = max_side / max(h, w)
+            bgr = cv2.resize(bgr, (max(1, int(w * ratio)), max(1, int(h * ratio))),
+                            interpolation=cv2.INTER_AREA)
+        ok, buf = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, 92])
+        return buf.tobytes() if ok else None
+    except Exception:
+        return None
+
+
+# ---------------------------------------------------------------- 主流程
+def polish_image(image_bytes: bytes, feedback: Optional[dict] = None,
+                strength: int = 2, max_side: int = 2048,
+                jpeg_quality: int = 92) -> Optional[bytes]:
+    """依回饋對症修圖。
+
+    feedback: scoring.analyze_photo() 的結果；None 時用均衡預設。
+    strength: 1 輕 / 2 標準 / 3 加強（整體乘數）。
+    """
+    try:
+        bgr = _load_bgr(image_bytes)
+    except Exception:
+        return None
+
+    st = min(1.5, max(0.6, strength / 2.0))  # 1→0.5, 2→1.0, 3→1.5
+    fb = feedback or {}
+    weak = set(fb.get("weak", []))
+    healthy = len(weak) == 0
+
+    def need(dim: str) -> float:
+        """大眾審美檔：好照片也吃 0.85 力道（現代通透感）；
+        有弱項的照片：弱項 1.0、其他 0.7。"""
+        if healthy:
+            return 0.85
+        return 1.0 if dim in weak else 0.7
+
+    try:
+        h, w = bgr.shape[:2]
+        if max(h, w) > max_side:
+            ratio = max_side / max(h, w)
+            bgr = cv2.resize(bgr, (max(1, int(w * ratio)),
+                                   max(1, int(h * ratio))), interpolation=cv2.INTER_AREA)
+
+        # 0) 噪點抑制（技術評審覺得偏髒就做；暗照提亮後雜訊會現形）
+        noise_score = fb.get("noise", 70)
+        if noise_score < 65:
+            bgr = _denoise(bgr, h=4.0 + (65 - noise_score) * 0.12)
+
+        # 1) 氛圍感知白平衡：好照片完全不動（gray-world 會把暖色調洗成灰）
+        means = bgr.reshape(-1, 3).mean(axis=0)  # B G R
+        warm_cast = float(means[2] - means[0])   # R - B
+        if healthy:
+            wb_gain = 0.0
+        elif warm_cast > 22:  # 有意境的暖色調（夕陽/黃昏/燈光）只做 25% 校正
+            wb_gain = 0.25
+        elif "exposure" in weak or "color" in weak:
+            wb_gain = 0.85 * need("color")
+        else:
+            wb_gain = 0.45
+        bgr = _gray_world_wb(bgr, gain=wb_gain)
+
+        # 2) 大眾風陰影微開（現代通透感）— 所有偏暗照片都提亮
+        #    （舊的 moody_dark 封鎖已移除：灰化真兇是 vibrance bug，已修；
+        #     現在提亮+vibrance 補償 = 鮮活不灰）
+        lab_chk = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)
+        lum_mean = float(lab_chk[:, :, 0].mean()) / 255.0
+        if "exposure" in weak:
+            bgr = _auto_exposure(bgr, strength=st)  # 目標 0.48 全額
+        elif lum_mean < 0.42:
+            # 大眾風：一律提亮到現代通透感（深夜目標略低防爆噪）
+            tgt = 0.42 if lum_mean >= 0.25 else 0.40
+            bgr = _auto_exposure(bgr, strength=st, target=tgt,
+                                 gamma_lo=0.80, gamma_hi=1.45)
+
+        # 3) 色階拉伸（曝光真的弱才做；夜景會被拉成灰）
+        if "exposure" in weak and lum_mean < 0.12:
+            stretch = need("exposure")
+            bgr = _levels_stretch(bgr,
+                                  lo_p=0.7 - 0.2 * stretch,
+                                  hi_p=99.4 - 0.1 * stretch)
+
+        # 4) CLAHE — 2026-12-12 診斷：CLAHE 會做出「HDR 味」，好照片完全不做；
+        #    只有曝光弱項才補一點局部對比（clip ≤ 1.0），避免壓黑陰影/路面黑斑
+        over_bright = lum_mean > 0.56
+        if healthy or over_bright:
+            clahe_clip = 0.0
+        else:
+            clahe_clip = 0.6 + 0.4 * need("exposure")
+        if clahe_clip > 0:
+            bgr = _clahe_l(bgr, clip=clahe_clip * st)
+
+        # 4.5) 輕 S 曲線 — 柔和對比（2026-12-12：0.07→0.04→0.02，不壓黑）
+        if not over_bright:
+            bgr = _s_curve(bgr, contrast=0.02 * st)
+
+        # 4.7) 高光柔壓（Muse ig01：天空死白拉回細節；只壓 >0.88 亮部）
+        bgr = _soft_highlights(bgr)
+        # 4.8) 天空壓色：死白低飽和亮部 → 淡藍灰（陰天也要有層次）
+        bgr = _sky_tone(bgr)
+
+        # 5) vibrance — 2026-12-12：鮮明boost 0.28→0.18（約 -36%，紅燈籠不溢色）
+        sat_scale = (1.0 + 0.18 * st) if healthy else \
+            (1.0 + 0.22 * need("color") * st)
+        bgr = _vibrance(bgr, scale=sat_scale)
+
+        # 6) 銳化 — 大眾風乾淨銳利；噪點多時收斂
+        sharp_amt = (0.45 * st) if healthy else \
+            (0.25 + 0.45 * need("sharpness")) * st
+        if fb.get("noise", 70) < 55:
+            sharp_amt *= 0.7
+        bgr = _unsharp(bgr, amount=sharp_amt)
+
+        ok, buf = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, jpeg_quality])
+        if not ok:
+            return None
+        return buf.tobytes()
+    except Exception:
+        return None

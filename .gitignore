@@ -1,0 +1,38 @@
+# 機密 — 絕不進版控
+.env
+*.key
+*.pem
+
+# 執行期產物 / 日誌 / 使用者資料
+out/
+logs/
+ngrok.log
+bot.log
+bot_stdout.log
+bot_stderr.log
+proc.log
+feedback.jsonl
+__pycache__/
+*.pyc
+
+# 輸出照片與測試圖（根目錄）
+/*.jpg
+/*.jpeg
+/*.png
+/*.webp
+
+# 外部二進位工具（Real-ESRGAN，見 README 下載說明）
+tools/
+
+# AI venv 與模型權重
+.venv/
+*.pt
+*.pth
+*.onnx
+*.safetensors
+
+# 批次夜測資料（400 張照片 + PDF，體積大不入庫）
+batch_test/
+batch_bad/
+batch_master/
+batch_showcase/

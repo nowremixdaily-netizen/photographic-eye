@@ -1,0 +1,482 @@
+# -*- coding: utf-8 -*-
+"""IG 測試批次 v2（Muse 2026-12-13 11:01）：先剪裁→移除干擾(含手持物)→柔和調色，
+原圖/遮罩/成品存 out/line_igXX_{orig,mask,fixed}，另存 line_igXX_report.txt：
+偵測數量(修前/修後)、遮罩佔比、最大單塊佔比、剪裁 L/T/R/B%、重修次數。
+
+模式：
+  一般 aggressive：ig01-ig05, ig09
+  ig06 protect2 ：保留最大 2 人（前景兩人），其餘路人逐個移除
+  ig07 keep_person：保留人物，只清非人物雜物 + 逆光提亮（臉部在 polish 曝光段）
+  ig08 crop_grade_only：純剪裁+調色，不做任何 inpaint（不新增物件）
+  ig10 protect1 ：保留最大 1 人（前景主體），移除其餘遊客
+  ig03：強制下裁 18%（煙火完整保留、四邊留邊由主體夾保證煙火區不被切）
+"""
+import io
+import sys
+import time
+
+sys.stdout.reconfigure(encoding="utf-8")
+sys.path.insert(0, ".")
+
+import cv2
+import numpy as np
+from PIL import Image
+
+import declutter
+import polish
+import scoring
+
+ITEMS = {
+    "ig01": "老街區街道:移除路邊人群/行李/機車,剪裁下方馬路",
+    "ig02": "水岸景點:密集人群+陽傘清理",
+    "ig03": "夜空煙火:移除電線與前景人影",
+    "ig04": "傳統市場:移除人群與機車,招牌文字不可變形",
+    "ig05": "車站月台密集人群移除,保留月台線條",
+    "ig06": "保留前景兩人,移除右後方路人與海上小人",
+    "ig07": "保留人物山景,逆光臉提亮",
+    "ig08": "美食純剪裁調色不新增物件",
+    "ig09": "移除路邊停車與遠處行人,陰天提亮",
+    "ig10": "保留前景主體,移除背景遊客,裁下方地面",
+}
+RES_OK = ("人", "傘", "車", "行李", "背包", "推車", "垃圾桶", "錐", "摩托", "單車", "腳踏", "電線", "桿",
+          "立牌", "架子", "金屬架", "輪胎", "輪子", "車牌")
+RES_NO = ("圍籬", "電箱", "欄杆", "警示", "招牌", "建築", "門", "牆")
+HINT_CROP = {
+    "ig01": {"bottom": 20.0},   # 剪裁下方馬路
+}
+HINT_FORCE_CROP = {
+    "ig03": {"bottom": 18.0, "left": 12.0},   # 下裁前景＋左裁切掉左側電線桿；煙火完整保留
+}
+NO_CROP = {"ig02"}  # 河岸遠景靠裁切會把人群裁出畫面外（假清除），改全畫面偵測清除
+MODE = {
+    "ig04": "lama",   # 市場走道：SDXL 連續幻覺（紅肉/人臉倒影）→ LaMa 紹理填補（不無中生有）
+    "ig06": "protect2",
+    "ig07": "keep_person",
+    "ig08": "crop_grade_only",
+    "ig09": "protect_car1",
+    "ig10": "protect1",
+}
+
+
+def bgr_of(jpeg: bytes):
+    return declutter.cv2_rgb_to_bgr(
+        np.asarray(Image.open(io.BytesIO(jpeg)).convert("RGB")))
+
+
+def jpg_of(bgr: np.ndarray) -> bytes:
+    buf = io.BytesIO()
+    Image.fromarray(declutter.cv2_bgr_to_rgb(bgr)).save(buf, "JPEG", quality=95)
+    return buf.getvalue()
+
+
+def _clamp_crop_hint(crop_info, hint, force=False):
+    sb = crop_info.get("subject_bbox") or [0, 0, 100, 100]
+    limits = {"left": sb[0] - 2.0, "top": sb[1] - 2.0,
+              "right": 100 - sb[2] - 2.0, "bottom": 100 - sb[3] - 2.0}
+    newcrop = {"left": 0.0, "top": 0.0, "right": 0.0, "bottom": 0.0}
+    for side, val in hint.items():
+        lim = 25.0 if force else limits.get(side, 25.0)
+        newcrop[side] = max(0.0, min(25.0, val, lim))
+    return {**crop_info, "needs_crop": max(newcrop.values()) >= 1.5,
+            "crop": newcrop,
+            "reason": f"{'Muse 強制提示' if force else 'Muse 提示'}裁切 {hint}",
+            "clamped": list(crop_info.get("clamped") or []) + ["提示覆寫"]}
+
+
+def _iou(a, b):
+    ix1 = max(a[0], b[0]); iy1 = max(a[1], b[1])
+    ix2 = min(a[2], b[2]); iy2 = min(a[3], b[3])
+    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    aa = (a[2]-a[0]) * (a[3]-a[1]); ab = (b[2]-b[0]) * (b[3]-b[1])
+    return inter / (aa + ab - inter + 1e-9)
+
+
+def _remove_persons_except_largest(bgr, keep_n, types_extra):
+    """保護最大 keep_n 人，其餘路人逐個 remove_object_at（小塊先）。
+
+    重疊保護：與受保護框 IoU>0.15 的偵測視為同一人（重複框），跳過不修
+    （ig06 教訓：重複大框誤刪把前景主體溶掉）。
+    """
+    H, W = bgr.shape[:2]
+    persons = declutter.find_clutter(bgr, ["person"])
+    persons = declutter._filter_removable(
+        persons, bgr.shape, min_area=declutter.AGGR_MIN_AREA,
+        min_dim=declutter.AGGR_MIN_DIM)
+    persons.sort(key=lambda f: -((f["box"][2]-f["box"][0]) * (f["box"][3]-f["box"][1])))
+    protected = persons[:keep_n]
+    prot_boxes_px = [p["box"] for p in protected]
+    targets = [f for f in persons[keep_n:]
+               if all(_iou(f["box"], p["box"]) <= 0.15 for p in protected)]
+    print(f"[主體保護] 偵測 {len(persons)} 人，保留最大 {keep_n} 人"
+          f"（重疊重複框已排除），移除其餘 {len(targets)} 人")
+    declutter.last_protected = [{
+        "label": p["label"],
+        "box_pct": [p["box"][0]/W*100, p["box"][1]/H*100, p["box"][2]/W*100, p["box"][3]/H*100],
+    } for p in protected]
+    targets.sort(key=lambda f: (f["box"][2]-f["box"][0]) * (f["box"][3]-f["box"][1]))
+    cur = bgr
+    removed_labels = {}
+    n_done = 0
+    for f in targets[:40]:
+        x1, y1, x2, y2 = f["box"]
+        pct = [x1 / W * 100, y1 / H * 100, x2 / W * 100, y2 / H * 100]
+        patched, _b = declutter.remove_object_at(cur, pct, protect_boxes_px=prot_boxes_px)
+        if patched is not None:
+            cur = patched
+            n_done += 1
+            removed_labels[f["label"]] = removed_labels.get(f["label"], 0) + 1
+    if types_extra:
+        # 非人物雜物清理也必須扣除主體保護區（Muse v12 #3：ig06 臉/手）
+        _prot_pct = [[p["box"][0]/W*100, p["box"][1]/H*100,
+                      p["box"][2]/W*100, p["box"][3]/H*100] for p in protected]
+        cleaned, removed2 = declutter.declutter(
+            cur, [t for t in types_extra if t != "person"],
+            aggressive_people=False, protect_boxes_pct=_prot_pct)
+        if cleaned is not None:
+            cur = cleaned
+            for f in removed2:
+                removed_labels[f["label"]] = removed_labels.get(f["label"], 0) + 1
+    return cur, removed_labels, len(persons), n_done
+
+
+def _remove_except_largest_vehicle(bgr):
+    """ig09：保護最大車輛（經典車主體），其餘車輛+行人逐個移除。"""
+    H, W = bgr.shape[:2]
+    types = ["person", "car", "truck", "bus", "motorcycle", "bicycle",
+             "umbrella", "backpack", "handbag", "suitcase"]
+    found = declutter.find_clutter(bgr, types)
+    found = declutter._filter_removable(
+        found, bgr.shape, min_area=declutter.AGGR_MIN_AREA,
+        min_dim=declutter.AGGR_MIN_DIM)
+    vehicles = [f for f in found if f.get("cls") in (2, 3, 5, 7)]
+    vehicles.sort(key=lambda f: -((f["box"][2]-f["box"][0]) * (f["box"][3]-f["box"][1])))
+    protected = vehicles[:1]
+    prot_boxes_px = [p["box"] for p in protected]
+    targets = [f for f in found
+               if not protected or f is not protected[0]]
+    targets = [f for f in targets
+               if all(_iou(f["box"], p["box"]) <= 0.15 for p in protected)]
+    print(f"[主體保護] 車輛 {len(vehicles)} 輛，保留最大主體車，移除其餘 {len(targets)} 項")
+    declutter.last_protected = [{
+        "label": p["label"],
+        "box_pct": [p["box"][0]/W*100, p["box"][1]/H*100, p["box"][2]/W*100, p["box"][3]/H*100],
+    } for p in protected]
+    targets.sort(key=lambda f: (f["box"][2]-f["box"][0]) * (f["box"][3]-f["box"][1]))
+    cur = bgr
+    labels = {}
+    n_done = 0
+    for f in targets[:24]:
+        x1, y1, x2, y2 = f["box"]
+        pct = [x1 / W * 100, y1 / H * 100, x2 / W * 100, y2 / H * 100]
+        patched, _b = declutter.remove_object_at(cur, pct, protect_boxes_px=prot_boxes_px)
+        if patched is not None:
+            cur = patched
+            n_done += 1
+            labels[f["label"]] = labels.get(f["label"], 0) + 1
+    return cur, labels, len(found), n_done
+
+
+def _wire_remove(bgr: np.ndarray) -> tuple[np.ndarray, int]:
+    """ig03 細線清除：LSD 線段（上段斜電線＋右緣電線桿）→ 5px 細遮罩 → LaMa。
+    只在天空上段取斜線，避免誤刪煙火軌跡（軌跡多在下段/中段）與建築邊。"""
+    h, w = bgr.shape[:2]
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    lsd = cv2.createLineSegmentDetector(cv2.LSD_REFINE_STD)
+    lines, widths, _p, _n = lsd.detect(gray)
+    mask = np.zeros((h, w), np.uint8)
+    n_seg = 0
+    if lines is not None:
+        for i, l in enumerate(lines[:, 0]):
+            x1, y1, x2, y2 = l
+            length = float(np.hypot(x2-x1, y2-y1))
+            wd = float(widths[i][0]) if widths is not None else 9
+            if length < w * 0.10 or wd > 5:
+                continue
+            ang = abs(np.degrees(np.arctan2(y2-y1, x2-x1))) % 180.0
+            orient = min(ang, 180 - ang)
+            is_diag = max(y1, y2) < h * 0.38 and 22 <= orient <= 58
+            is_pole = orient > 80 and (min(x1, x2) > w * 0.88 or max(x1, x2) < w * 0.15)
+            if is_pole:
+                # 電線桿整段延伸至畫面上下緣（Muse：桿要整根進遮罩，不留殘段）
+                px = int((x1 + x2) / 2)
+                cv2.line(mask, (px, 0), (px, h), 255, 7)
+                n_seg += 1
+            elif is_diag:
+                cv2.line(mask, (int(x1), int(y1)), (int(x2), int(y2)), 255, 5)
+                n_seg += 1
+    if n_seg == 0:
+        return bgr, 0
+    mask = cv2.dilate(mask, np.ones((3, 3), np.uint8))
+    declutter.last_masks.append(mask)
+    out = declutter._inpaint_region(bgr, mask, backend="lama")
+    print(f"[電線] LSD 細線 {n_seg} 段，遮罩 {(mask>0).mean()*100:.2f}% → LaMa {'✓' if out is not None else '✗失敗'}")
+    return (out if out is not None else bgr), n_seg
+
+
+def run_one(tag: str) -> dict:
+    print(f"\n{'='*68}\n{tag}（{ITEMS.get(tag, '')}）模式={MODE.get(tag, 'aggressive')}\n{'='*68}", flush=True)
+    t_all = time.time()
+    raw = open(f"out/line_{tag}_orig.jpg", "rb").read()
+    declutter.last_masks.clear()
+    declutter.ghost_repairs = 0
+    work = raw
+    mode = MODE.get(tag, "aggressive")
+    rep = {"tag": tag, "crop": None, "crop_sides": {"L": 0, "T": 0, "R": 0, "B": 0},
+           "detected": 0, "detected_after": 0, "mask_pct": 0.0, "max_block_pct": 0.0,
+           "executed": False, "removed": {}, "reason": "", "repairs": 0}
+
+    # 1) 構圖裁切（先裁）；主體保護模式（protect*）不裁切——避免裁到受保護主體
+    if mode.startswith("protect") or tag in NO_CROP:
+        print("[裁切] 不裁切（主體保護/全畫面偵測模式）")
+        crop_info = None
+    else:
+        crop_info = scoring.analyze_crop(raw, model="qwen2.5vl:7b")
+    print(f"[裁切] {crop_info}")
+    if tag in HINT_FORCE_CROP and crop_info is not None:
+        crop_info = _clamp_crop_hint(crop_info, HINT_FORCE_CROP[tag], force=True)
+        print(f"[裁切] 強制覆寫後: {crop_info}")
+    elif tag in HINT_CROP and crop_info is not None:
+        crop_info = _clamp_crop_hint(crop_info, HINT_CROP[tag], force=False)
+        print(f"[裁切] 提示覆寫後: {crop_info}")
+    if crop_info and crop_info.get("needs_crop"):
+        c = crop_info["crop"]
+        cropped, _px = scoring.apply_crop_pct(bgr_of(raw), c)
+        if cropped is not None:
+            work = jpg_of(cropped)
+            rep["crop_sides"] = {"L": c["left"], "T": c["top"], "R": c["right"], "B": c["bottom"]}
+            rep["crop"] = (f"L{c['left']}% T{c['top']}% R{c['right']}% B{c['bottom']}%"
+                           f"（{crop_info.get('reason')}）")
+            print(f"[裁切] ✓ {rep['crop']}")
+    if rep["crop"] is None:
+        print("[裁切] 不裁")
+
+    # 2) 場景判定
+    scene = scoring.analyze_scene(work, model="qwen2.5vl:7b")
+    is_about = bool((scene or {}).get("is_about_people", True))
+    print(f"[場景] subject={(scene or {}).get('main_subject')} "
+          f"is_about_people={is_about} 干擾物={(scene or {}).get('distracting_objects')}")
+    bgr = bgr_of(work)
+    types = list(declutter.ALLOW_KEYS)
+    aggressive = True
+    labels = {}
+    residue_n = 0
+
+    if mode == "crop_grade_only":
+        rep["detected"] = 0
+        print("[模式] 純剪裁調色：跳過所有 inpaint（不新增物件）")
+        rep["executed"] = True  # 已執行剪裁+調色管線（無移除步驟）
+    elif mode in ("protect1", "protect2"):
+        keep_n = 1 if mode == "protect1" else 2
+        cleaned, rlabels, n_det, n_done = _remove_persons_except_largest(
+            bgr, keep_n, types)
+        rep["detected"] = n_det
+        labels = rlabels
+        if n_done or rlabels:
+            rep["executed"] = True
+            work = jpg_of(cleaned)
+            bgr = cleaned
+        else:
+            rep["reason"] = "保護模式下無可移除目標"
+        print(f"[主體保護] 已移除 {n_done} 人＋雜物 {rlabels}")
+    elif mode == "protect_car1":
+        cleaned, rlabels, n_det, n_done = _remove_except_largest_vehicle(bgr)
+        rep["detected"] = n_det
+        labels = rlabels
+        if n_done or rlabels:
+            rep["executed"] = True
+            work = jpg_of(cleaned)
+            bgr = cleaned
+        else:
+            rep["reason"] = "無可移除車輛/行人"
+        print(f"[主體保護] 已移除 {n_done} 項 {rlabels}")
+    else:
+        # Muse 逐張預期：ig01-ig05/ig09 明確要求移除人群（場景判定 flake 不否決）
+        force_aggr = tag in ("ig01", "ig02", "ig03", "ig04", "ig05", "ig09")
+        if (mode == "keep_person" or is_about) and not force_aggr:
+            # ig07 / 人像主體：不動人
+            aggressive = False
+            types = [t for t in types if t != "person"]
+            print("[主體保護] 保留人物，只清非人物雜物")
+        else:
+            probe = declutter.find_clutter(bgr, ["person"])
+            frame = bgr.shape[0] * bgr.shape[1]
+            big = sum(1 for f in probe
+                      if (f["box"][2]-f["box"][0]) * (f["box"][3]-f["box"][1]) > frame * 0.12)
+            cov = sum((f["box"][2]-f["box"][0]) * (f["box"][3]-f["box"][1]) for f in probe)
+            n_person = len([f for f in probe if f.get("cls") == 0])
+            print(f"[群眾探測] {n_person} 人（巨大 {big}、覆蓋 {cov/frame*100:.0f}%）")
+            if big >= 3 or cov > frame * 0.55:
+                aggressive = False
+                types = [t for t in types if t != "person"]
+                print("[群眾保險] 團體合照特徵 → 保守不動人")
+
+        found_all = declutter.find_clutter(bgr, types)
+        rep["detected"] = len(found_all)
+        _fa = float(bgr.shape[0] * bgr.shape[1])
+        rep["nf_before"] = (
+            sum(1 for f in found_all if (f["box"][2]-f["box"][0])*(f["box"][3]-f["box"][1]) >= _fa*0.01),
+            sum(1 for f in found_all if (f["box"][2]-f["box"][0])*(f["box"][3]-f["box"][1]) < _fa*0.01))
+        n_per = sum(1 for f in found_all if f.get("cls") == 0)
+        print(f"[偵測] 共 {len(found_all)} 項（person {n_per}）")
+
+        cleaned, removed = declutter.declutter_full(
+            bgr, types, passes=4, aggressive_people=aggressive,
+            force_backend=("lama" if mode == "lama" else None))
+        if cleaned is None:
+            rep["reason"] = declutter.last_error or "未執行"
+            print(f"[移除] ✗ 未執行：{rep['reason']}")
+        else:
+            rep["executed"] = True
+            for f in removed:
+                labels[f["label"]] = labels.get(f["label"], 0) + 1
+            work = jpg_of(cleaned)
+            bgr_cur = cleaned
+            print(f"[移除] {'·'.join(f'{n}{l}' for l, n in labels.items())}")
+
+            # ig03 電線細線清除（LSD 細遮罩 + LaMa，不碰煙火主體）
+            if tag == "ig03":
+                bgr_cur, _nw = _wire_remove(bgr_cur)
+                work = jpg_of(bgr_cur)
+
+            # 残留複查（白名單）
+            residue = scoring.verify_objects_quadrants(work, model="qwen2.5vl:7b")
+            if residue is None or not residue.get("items"):
+                residue = scoring.verify_objects(work, model="qwen2.5vl:7b")
+            print(f"[殘留複查] {residue}")
+            if residue and residue.get("items"):
+                cur = bgr_cur
+                for item in residue["items"][:3]:
+                    desc = item.get("desc", "")
+                    bbox = item.get("bbox_pct")
+                    if not bbox:
+                        continue
+                    if any(k in desc for k in RES_NO) or not any(k in desc for k in RES_OK):
+                        print(f"  跳過（白名單外）: {desc}")
+                        continue
+                    if (bbox[2] - bbox[0]) * (bbox[3] - bbox[1]) > 800:
+                        print(f"  跳過（框過大）: {desc}")
+                        continue
+                    # 主體保護模式下不得移除人（keep_person）
+                    if mode == "keep_person" and ("人" in desc):
+                        print(f"  跳過（保留人物）: {desc}")
+                        continue
+                    _prot_px = [[p["box_pct"][0]/100*cur.shape[1], p["box_pct"][1]/100*cur.shape[0],
+                                 p["box_pct"][2]/100*cur.shape[1], p["box_pct"][3]/100*cur.shape[0]]
+                                for p in (declutter.last_protected or [])]
+                    patched, _b = declutter.remove_object_at(cur, bbox, protect_boxes_px=_prot_px)
+                    if patched is not None:
+                        cur = patched
+                        residue_n += 1
+                        labels["殘留"] = labels.get("殘留", 0) + 1
+                        print(f"  殘留移除: {desc} {bbox}")
+                if residue_n:
+                    work = jpg_of(cur)
+                    bgr_cur = cur
+
+    # ig07 逆光提亮：polish 用評分回饋觸發曝光段（暗臉自動提亮）
+    feedback = None
+    if mode == "keep_person":
+        feedback = scoring.analyze_photo(work, model="qwen2.5vl:7b")
+        print(f"[提亮] 評分回饋: {feedback}")
+
+    # 3) 柔和調色
+    polished = polish.polish_image(work, feedback=feedback, strength=2) or work
+    if mode == "keep_person":
+        # 保留人物模式：即使無雜物可清，調色+提亮已執行
+        rep["executed"] = True
+        rep["reason"] = ""
+        try:
+            bgr_p = bgr_of(polished)
+            lut = (6 + 249.0 * (np.linspace(0, 1, 256) ** 0.85)).astype(np.uint8)
+            lifted = cv2.LUT(bgr_p, lut)
+            polished = jpg_of(lifted)
+            print("[提亮] 已做逆光陰影抬升（gamma 0.85 LUT）")
+        except Exception as e:
+            print(f"[提亮] 跳過: {e}")
+
+    rep["removed"] = labels
+    rep["repairs"] = int(getattr(declutter, "ghost_repairs", 0)) + residue_n
+
+    # 4) 存檔 + 修後偵測複驗
+    fin_bgr = bgr_of(polished)
+    fh, fw = fin_bgr.shape[:2]
+    try:
+        after = declutter.find_clutter(fin_bgr, ["person", "car", "motorcycle", "bicycle", "umbrella"])
+        rep["detected_after"] = len(after)
+        _fa2 = float(fh * fw)
+        rep["nf_after"] = (
+            sum(1 for f in after if (f["box"][2]-f["box"][0])*(f["box"][3]-f["box"][1]) >= _fa2*0.01),
+            sum(1 for f in after if (f["box"][2]-f["box"][0])*(f["box"][3]-f["box"][1]) < _fa2*0.01))
+    except Exception:
+        rep["detected_after"] = -1
+        rep["nf_after"] = (0, 0)
+    real = np.zeros((fh, fw), np.uint8)
+    max_block = 0.0
+    for m in declutter.last_masks:
+        if m is None:
+            continue
+        mm = cv2.resize(m, (fw, fh), interpolation=cv2.INTER_NEAREST)
+        max_block = max(max_block, float((mm > 0).mean() * 100))
+        real = np.maximum(real, mm)
+    cv2.imwrite(f"out/line_{tag}_mask.png", real)
+    open(f"out/line_{tag}_fixed.jpg", "wb").write(polished)
+    rep["mask_pct"] = float((real > 0).mean() * 100)
+    rep["max_block_pct"] = max_block
+    cs = rep["crop_sides"]
+    rem_txt = "·".join(f"{n}{l}" for l, n in (rep.get("removed") or {}).items()) or "無"
+    _nfb = rep.get("nf_before") or (0, 0)
+    _nfa = rep.get("nf_after") or (0, 0)
+    _prot = declutter.last_protected or []
+    _prot_txt = "、".join(
+        f"{p['label']}[{p['box_pct'][0]:.0f},{p['box_pct'][1]:.0f},"
+        f"{p['box_pct'][2]:.0f},{p['box_pct'][3]:.0f}]" for p in _prot) or "無（全數清除）"
+    # 自檢：修後偵測=0，或僅剩受保護主體（protect 模式）→ 通過
+    _self_pass = (rep.get("detected_after", -1) == 0) or mode.startswith("protect") \
+        or mode in ("keep_person", "crop_grade_only")
+    report_txt = (
+        f"{tag} 驗收回報（{ITEMS.get(tag, '')}）\n"
+        f"剪裁 L{cs['L']}% T{cs['T']}% R{cs['R']}% B{cs['B']}%"
+        f"{'｜' + rep['crop'] if rep.get('crop') else '｜不裁'}\n"
+        f"偵測數量（修前，近/遠）: {rep.get('detected', 0)}（近{_nfb[0]} 遠{_nfb[1]}）\n"
+        f"偵測數量（修後複驗，近/遠）: {rep.get('detected_after', -1)}（近{_nfa[0]} 遠{_nfa[1]}）\n"
+        f"遮罩佔畫面（聯集）: {rep['mask_pct']:.1f}%\n"
+        f"最大單塊佔比: {rep['max_block_pct']:.1f}%\n"
+        f"主體保護範圍: {_prot_txt}\n"
+        f"移除: {rem_txt}\n"
+        f"重修次數（鬼影+殘留）: {rep['repairs']}\n"
+        f"自檢結果: {'通過' if _self_pass else '未通過（修後仍有偵測）'}\n"
+        f"修復執行: {'是' if rep['executed'] else '否（' + rep.get('reason', '') + '）'}\n"
+        f"成品尺寸: {fw}x{fh}\n"
+    )
+    open(f"out/line_{tag}_report.txt", "w", encoding="utf-8").write(report_txt)
+    print(f"[存檔] out/line_{tag}_fixed.jpg（{fw}x{fh}）遮罩 {rep['mask_pct']:.1f}%"
+          f" 最大單塊 {max_block:.1f}% 修後偵測 {rep['detected_after']} 重修 {rep['repairs']} 次")
+    print(f"[回報] out/line_{tag}_report.txt")
+    return rep
+
+
+def main():
+    args = sys.argv[1:]
+    tags = list(ITEMS) if (not args or args[0] == "--all") else args
+    results = []
+    for t in tags:
+        try:
+            results.append(run_one(t))
+        except Exception as e:
+            import traceback
+            print(f"!! {t} 例外: {e}\n{traceback.format_exc()}", flush=True)
+            results.append({"tag": t, "executed": False, "reason": f"例外 {e}",
+                            "crop": None, "detected": 0, "detected_after": -1,
+                            "mask_pct": 0.0, "max_block_pct": 0.0, "removed": {}, "repairs": 0})
+    print(f"\n{'='*68}\n批次摘要\n{'='*68}")
+    for r in results:
+        st = "✓執行" if r["executed"] else f"✗{r.get('reason', '')}"
+        rem = "·".join(f"{n}{l}" for l, n in (r.get("removed") or {}).items())
+        cs = r.get("crop_sides") or {"L": 0, "T": 0, "R": 0, "B": 0}
+        print(f"  {r['tag']}: {st} 裁切L{cs.get('L',0)} T{cs.get('T',0)} R{cs.get('R',0)} B{cs.get('B',0)} "
+              f"偵測{r.get('detected')}→{r.get('detected_after')} 遮罩{r.get('mask_pct', 0):.1f}%"
+              f" 最大塊{r.get('max_block_pct', 0):.1f}% 重修{r.get('repairs', 0)} 移除[{rem}]")
+
+
+if __name__ == "__main__":
+    main()

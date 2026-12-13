@@ -1,0 +1,637 @@
+# -*- coding: utf-8 -*-
+"""攝影眼 — AI 照片評分模組 v2
+
+雙評審制（A2）＋ 維度化評分（A1）＋ Ollama 強制 JSON（A3）：
+
+- 大眾評審 pop   ：曝光 / 構圖 / 色彩 / 清晰 / 吸睛 五維度 + 總評
+- 技術評審 tech  ：曝光 / 色彩 / 清晰 / 噪點 四維度 + 總評
+
+合併 → 加權總分 + 各維度分數 +「待加強維度」清單（給修圖對症下藥）。
+"""
+from __future__ import annotations
+
+import base64
+import io
+import json
+import urllib.error
+import urllib.request
+from typing import Optional
+
+OLLAMA_URL = "http://127.0.0.1:11434/api/chat"
+DEFAULT_MODEL = "qwen2.5vl:7b"
+TIMEOUT = 180  # 秒
+
+POP_PROMPT = """你是一位精通「大眾審美」的攝影評審，請從一般大眾的眼光評估這張照片。
+請依「攝影眼構圖十則」評分（2026 構圖標準）：
+一、唯一主體：先找到唯一主體，主體要第一眼可見；兩個同等強的興趣點搶戲要扣分。
+二、減法優先：路人、車輛、路障、雜物、主體頭上長出的桿子/傘/招牌邊緣，凡搶注意力又與主體無關的都算干擾。
+三、不預設居中：主體偏置三分交點最佳；居中只適合對稱建築、單一強主體、孤獨氛圍，無理由的居中要扣分。
+四、視線留白：人物/動物/車輛面朝或移動方向的前方要留白；視線是隱形引導線，視線撞牆（前方貼邊）要扣分。
+五、引導線：路、河岸、欄杆、影子、建築邊緣、曲線應把視線送到主體；把視線帶出畫面的線條是扣分項。
+六、負空間：天空/水面/素牆比例要與主體平衡，有透氣感；過空或過擠都扣分。
+七、層次深度：前景—中景—背景分明、前景框取增縱深；遠層應自然變淡（修得跟前景一樣銳利反而假）。
+八、背景安靜：主體背後無穿頭線（線條從頭/身穿過）、無與主體同亮同色的干擾。
+九、視覺重量：小而暗或鮮豔的元素重量大；左右上下配平才穩。
+十、光線色彩：側光有立體感、光質柔和漸層；頂光平面化、硬光死白要扣分。
+請給以下五個維度各一個 0-100 的整數分數。評分務必有鑑別度（大多數手機隨手拍落在 40-65，不要因禮貌給高分）：
+- exposure：曝光與光線（嚴重偏暗/過曝、死黑爆白扣分；硬光平面、無立體感扣分）
+- composition：構圖與主體（依十則一到九逐條檢視：唯一主體、三分偏置、視線留白、引導線、負空間、層次、背景安靜、重量平衡；干擾雜物多要扣分）
+- color：色彩表現（單調灰暗扣分；有意境的色調不算扣分）
+- sharpness：清晰度（模糊、抖動扣分）
+- appeal：第一眼吸睛度（主體是否一眼聚焦、畫面是否乾淨有透氣感；路人滑到會不會停下來看）
+reasons 用 30 字內繁體中文總評（點出最大的構圖問題）。
+只輸出 JSON：{"exposure":n,"composition":n,"color":n,"sharpness":n,"appeal":n,"reasons":"..."}"""
+
+TECH_PROMPT = """你是一位嚴格的影像技術審查員，只看技術品質、不管題材美醜。
+請給以下四個維度各一個 0-100 的整數分數：
+- exposure：曝光技術（直方圖健康度、是否欠曝/過曝、反差是否不足）
+- color：色彩技術（白平衡準確度、飽和是否適當、有無嚴重色偏）
+- sharpness：清晰度技術（實際銳利程度、有無手震）
+- noise：乾淨度（雜訊、顆粒、壓縮劣化；100=非常乾淨）
+reasons 用 30 字內繁體中文。
+只輸出 JSON：{"exposure":n,"color":n,"sharpness":n,"noise":n,"reasons":"..."}"""
+
+SCENE_PROMPT = """分析這張照片的拍攝意圖與干擾元素（攝影眼標準：先定唯一主體、減法優先），只輸出 JSON：
+{"main_subject": "唯一主體，10字內繁體中文（若畫面有兩個同等強的興趣點搶戲，填第一眼看到的那個）",
+ "is_about_people": <true 或 false，照片的主角/重點是不是「這些人本身」。人像、團體照、婚禮、家庭合照、刻意拍的人物紀念照=true。旅遊景點/建築/風景/街景/美食/物品照裡「順便入鏡的路人遊客」不算主體→false（大眾通常希望這種路人被移除）>,
+ "distracting_people": <true 或 false，畫面中是否有「非主角的路人/遊客/背影路人」干擾主體（就算主體是建築或風景也算）。沒有則 false>,
+ "clutter_classes": <列出實際出現且「遮擋/干擾主體」的類型，從 person,car,bus,truck,bicycle,motorcycle,backpack,handbag,umbrella,suitcase。只要是干擾主體的路人/遊客就要列 person（旅遊照、街景照很常見）；路人手持物（背包/手提包/雨傘/行李箱）跟著人一起列入；車輛路障若搶注意力也列入。只有當照片主題就是這些人本身（合照/人像）時才不要列 person。沒有干擾就空陣列>,
+ "distracting_objects": <列出主體周圍搶注意力的非類別干擾物，繁體中文短詞，例如：頭上長出的電線桿/招牌邊緣突出的鐵條/垃圾桶/交通錐/安全帽。沒有則空陣列>,
+ "wide_angle": <true 或 false，照片邊緣的直線是否被廣角鏡拉彎（桶狀失真）>,
+ "has_horizon": <true 或 false，是否有明顯的地平線或水平參考物（海面、湖面、平原、筆直街道、建築水平橫樑）。人像、室內、動物特寫=false>}"""
+
+# 總分權重（A1）
+WEIGHTS = {
+    "exposure": 0.20,
+    "composition": 0.25,
+    "color": 0.20,
+    "sharpness": 0.15,
+    "appeal": 0.20,
+}
+
+DIMS = ("exposure", "composition", "color", "sharpness", "appeal")
+WEAK_THRESHOLD = 62  # 低於此分視為「待加強維度」
+
+# 場景判定允許的雜物類型（與 declutter 模組對應）
+ALLOW_KEYS = ["person", "car", "bus", "truck", "bicycle", "motorcycle",
+              "backpack", "handbag", "umbrella", "suitcase"]
+
+
+def _prep_b64(image_bytes: bytes, max_side: int) -> bytes:
+    """太大張先縮小，加快推論。失敗就回傳原 bytes。"""
+    try:
+        from PIL import Image
+        img = ImageOps_exif_transpose(Image.open(io.BytesIO(image_bytes)))
+        if max(img.size) > max_side:
+            ratio = max_side / max(img.size)
+            img = img.resize((max(1, int(img.width * ratio)),
+                              max(1, int(img.height * ratio))), Image.LANCZOS)
+        buf = io.BytesIO()
+        img.convert("RGB").save(buf, "JPEG", quality=90)
+        return buf.getvalue()
+    except Exception:
+        return image_bytes
+
+
+def _ask(image_bytes: bytes, prompt: str, model: str) -> Optional[dict]:
+    """呼叫 Ollama（format=json 強制 JSON），回傳 dict 或 None。"""
+    b64 = base64.b64encode(_prep_b64(image_bytes, 1280)).decode("ascii")
+    payload = {
+        "model": model,
+        "messages": [{"role": "user", "content": prompt, "images": [b64]}],
+        "stream": False,
+        "format": "json",  # A3：強制 JSON 輸出
+        "options": {"temperature": 0.4, "num_predict": 512},  # 截斷會炸 JSON 解析
+    }
+    req = urllib.request.Request(
+        OLLAMA_URL,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+            out = json.load(resp)
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError):
+        return None
+    content = (out.get("message") or {}).get("content", "")
+    if isinstance(content, list):  # 某些版本回 list
+        content = "".join(str(x) for x in content)
+    try:
+        data = json.loads(content)
+        if isinstance(data, dict):
+            return data
+    except (json.JSONDecodeError, TypeError):
+        pass
+    # 保險：regex 抽 JSON
+    import re
+    m = re.search(r"\{.*\}", content, re.DOTALL)
+    if m:
+        try:
+            return json.loads(m.group(0))
+        except json.JSONDecodeError:
+            return None
+    return None
+
+
+def _clamp(v, default=50) -> int:
+    try:
+        n = int(round(float(v)))
+    except (TypeError, ValueError):
+        return default
+    return min(100, max(0, n))
+
+
+def analyze_photo(image_bytes: bytes, model: str = DEFAULT_MODEL) -> Optional[dict]:
+    """雙評審合併分析。回傳：
+    {"total", "exposure", "composition", "color", "sharpness", "appeal",
+     "noise", "reasons", "weak":[維度,…]}
+    失敗回傳 None。
+    """
+    if not image_bytes:
+        return None
+    pop = _ask(image_bytes, POP_PROMPT, model)
+    if pop is None:
+        return None
+    tech = _ask(image_bytes, TECH_PROMPT, model) or {}
+
+    merged = {
+        "exposure": round(0.5 * _clamp(pop.get("exposure")) + 0.5 * _clamp(tech.get("exposure"))),
+        "color": round(0.5 * _clamp(pop.get("color")) + 0.5 * _clamp(tech.get("color"))),
+        "sharpness": round(0.5 * _clamp(pop.get("sharpness")) + 0.5 * _clamp(tech.get("sharpness"))),
+        "composition": _clamp(pop.get("composition")),
+        "appeal": _clamp(pop.get("appeal")),
+        "noise": _clamp(tech.get("noise"), default=70),
+        "reasons": str(pop.get("reasons", "")).strip()[:120],
+    }
+    merged["total"] = round(sum(WEIGHTS[d] * merged[d] for d in DIMS))
+    merged["weak"] = [d for d in DIMS if merged[d] < WEAK_THRESHOLD]
+    return merged
+
+
+def analyze_scene(image_bytes: bytes, model: str = DEFAULT_MODEL) -> Optional[dict]:
+    """場景判定：主體 / 人物是否主體 / 雜物類型 / 廣角失真。失敗回傳 None。"""
+    data = _ask(image_bytes, SCENE_PROMPT, model)
+    if not data:
+        return None
+    is_about_people = _as_bool(data.get("is_about_people"), default=True)
+    clutter = [c for c in (data.get("clutter_classes") or [])
+               if isinstance(c, str) and c in ALLOW_KEYS]
+    distracting_people = _as_bool(data.get("distracting_people"), default=False)
+    # 大眾需求推斷：主體不是人，但有路人/遊客干擾 → 應移除 person
+    if (not is_about_people) and distracting_people and "person" not in clutter:
+        clutter.append("person")
+    # 保守：照片主題就是人（人像/合照）→ 絕不把人當雜物
+    if is_about_people:
+        clutter = [c for c in clutter if c != "person"]
+    return {
+        "main_subject": str(data.get("main_subject", "")).strip()[:20],
+        "is_about_people": is_about_people,
+        "distracting_people": distracting_people,
+        "clutter_classes": clutter,
+        # 攝影眼減法（2026 構圖二）：主體周圍的非類別干擾物（頭上桿子/招牌邊緣/帽…）
+        # 進 log 供殘留補刀（VLM bbox 路徑）與人工檢查參考
+        "distracting_objects": [
+            str(o).strip()[:12] for o in (data.get("distracting_objects") or [])
+            if isinstance(o, str) and o.strip()
+        ][:5],
+        "wide_angle": _as_bool(data.get("wide_angle"), default=False),
+        "has_horizon": _as_bool(data.get("has_horizon"), default=False),
+    }
+
+
+VERIFY_PROMPT = """這張照片裡還有任何 person(人)、car(汽車)、bus、truck、bicycle、motorcycle 殘留嗎？
+注意：畫面邊緣只露出一半的車輛或人物也要算！只輸出 JSON：
+{"remaining": ["實際殘留的類型，沒有則空陣列"], "location": "主要殘留位置：左邊/右邊/上面/下面/中間/無", "desc": "20字內繁中描述"}"""
+
+
+VERIFY_OBJECTS_PROMPT = """這張照片裡還有什麼「擋住主體或干擾畫面」的東西嗎？
+包括：人物、汽機車、以及任何雜物（垃圾桶、交通錐、消防栓、招牌、雜物堆、設備…）；
+也包括主體頭上「長出來」的桿子/電線、招牌邊緣突出物、被丟棄的傘/帽子（攝影眼減法標準）。
+只輸出 JSON：
+{"items": [{"desc": "干擾物描述（15字內繁中）", "bbox": [x1, y1, x2, y2]}]}
+bbox = 該物體的邊界框，用照片寬高的「百分比 0-100」表示，盡量框準。
+完全沒有干擾物就輸出 {"items": []}"""
+
+
+QUAD_PROMPT = """列出這張照片裡「所有」屬於以下類別的東西：
+圍籬、路障、警示欄、交通錐、垃圾桶、水桶、機車、腳踏車、施工設備、電箱、廢棄物、障礙物、
+被丟棄的傘、帽子、主體頭上長出的桿子或電線。
+寧可多報不可漏報！主體建築、雕像裝飾、人物不算。
+只輸出 JSON：
+{"items": [{"desc": "東西的名稱", "bbox": [x1, y1, x2, y2]}]}
+bbox 是該東西的邊界框（左上到右下），沒有就輸出 {"items": []}"""
+
+
+CROP_PROMPT = """你是攝影眼構圖師，任務：判斷照片是否該裁切來改善構圖。嚴格按兩個步驟想，所有欄位必填，只輸出 JSON：
+第一步（必做）：框出唯一主體的完整邊界框（含頭頂/手腳/建築尖頂，不可切到）。
+第二步（必做）：檢查四個邊的留白——哪一邊的留白/負空間明顯過多（超過主體大小的 1.5 倍、或明顯死空間），就裁那一邊；主體面朝或移動方向的那一側是「視線留白」，禁止裁；畫面已平衡就全部 0。
+輸出 JSON：
+{"subject_bbox": [x1,y1,x2,y2],  <主體完整框，百分比 0-100，必填>
+ "subject_kind": "person"|"animal"|"vehicle"|"scene",  <主體類型；建築/招牌/風景=scene>,
+ "subject_faces": "left"|"right"|"none",  <僅 person/animal/vehicle 填面朝；scene 填 none>,
+ "needs_crop": <true=有任何一邊該裁；false=畫面已平衡>,
+ "crop": {"left":n,"top":n,"right":n,"bottom":n},  <各邊裁掉百分比 0-25；全 0=不裁>,
+ "reason": "30字內繁中理由"}
+鐵則：每邊最多 25%；裁切框不可碰到主體；寧少勿多；只要任何一邊 ≥2 就必須 needs_crop=true。"""
+
+
+def analyze_crop(image_bytes: bytes, model: str = DEFAULT_MODEL) -> Optional[dict]:
+    """攝影眼構圖裁切判定（Muse 09:37）：qwen 給裁切框 + 主體框，本函式做硬性安全夾。
+
+    回傳 {"needs_crop", "crop": {l,t,r,b}, "subject_bbox", "reason", "clamped": [...]}
+    保證：每邊 ≤25%；裁切後主體 bbox 完整保留（含 2% 邊距）；
+    面朝側不裁；「有實際裁切值」即視為 needs_crop（7B 常把 flag 寫錯）；
+    subject_bbox 缺漏時重試一次；再缺則保守不裁。
+    """
+    data = None
+    for _attempt in range(2):
+        data = _ask(image_bytes, CROP_PROMPT, model)
+        if data and isinstance(data.get("subject_bbox"), (list, tuple)) \
+                and len(data["subject_bbox"]) >= 4:
+            break
+    if not data:
+        return None
+    # 主體框：qwen 常無視「百分比」指示回像素座標（本輪實測）→ 用 _norm_bbox_pct 統一
+    from PIL import Image as _PIL
+    try:
+        _w, _h = _PIL.open(io.BytesIO(image_bytes)).size
+    except Exception:
+        _w = _h = 0
+    sb = data.get("subject_bbox")
+    subject_bbox = None
+    if isinstance(sb, (list, tuple)) and len(sb) >= 4 and _w and _h:
+        subject_bbox = _norm_bbox_pct(sb[:4], _w, _h)
+    if subject_bbox is None:
+        return {"needs_crop": False,
+                "crop": {"left": 0, "top": 0, "right": 0, "bottom": 0},
+                "subject_bbox": None,
+                "reason": "主體框缺漏，保守不裁",
+                "clamped": [], "faces": "none"}
+    needs = _as_bool(data.get("needs_crop"), default=False)
+    crop = data.get("crop") or {}
+    if not isinstance(crop, dict):
+        crop = {}
+    l = max(0.0, min(25.0, float(crop.get("left", 0) or 0)))
+    t = max(0.0, min(25.0, float(crop.get("top", 0) or 0)))
+    r = max(0.0, min(25.0, float(crop.get("right", 0) or 0)))
+    b = max(0.0, min(25.0, float(crop.get("bottom", 0) or 0)))
+
+    # qwen crop 數字不穩（語義說要裁、數字給 0）→ 三分點幾何規則接管
+    # （只用 qwen 可靠給出的 subject_bbox + faces 計算；死空間量測已棄用：
+    #  天空/素牆低細節是負空間、模糊前景可能是框景，不能以細節低就裁。）
+    used_thirds = False
+    if max(l, t, r, b) < 1.5 and subject_bbox is not None:
+        tc = _thirds_suggested_crop(subject_bbox)
+        if max(tc.values()) >= 1.5:
+            l, t, r, b = tc["left"], tc["top"], tc["right"], tc["bottom"]
+            used_thirds = True
+
+    clamped = []
+    if used_thirds:
+        clamped.append("三分點規則計算（qwen 主體框+面朝）")
+    MARGIN = 2.0  # 主體與畫邊最小留白（%）
+    if subject_bbox is not None:
+        x1, y1, x2, y2 = subject_bbox
+        # 左裁不可超過主體左緣-邊距；右/上/下同理
+        for side, val, edge in (("left", l, x1), ("top", t, y1),
+                                ("right", r, 100 - x2), ("bottom", b, 100 - y2)):
+            limit = max(0.0, edge - MARGIN)
+            if val > limit:
+                clamped.append(f"{side} {val:.0f}%→{limit:.0f}%（保主體）")
+                if side == "left":
+                    l = limit
+                elif side == "top":
+                    t = limit
+                elif side == "right":
+                    r = limit
+                else:
+                    b = limit
+
+    # 面朝方向側不裁（留白保留）：只適用 person/animal/vehicle 主體；
+    # scene（建築/招牌/風景）無面朝概念，不夾（否則會把正確裁切誤殺歸零）
+    faces = str(data.get("subject_faces", "none") or "none").strip().lower()
+    kind = str(data.get("subject_kind", "") or "").strip().lower()
+    if kind in ("person", "animal", "vehicle"):
+        if faces in ("left", "左") and l > 0:
+            clamped.append(f"left {l:.0f}%→0%（面朝側留白）")
+            l = 0.0
+        elif faces in ("right", "右") and r > 0:
+            clamped.append(f"right {r:.0f}%→0%（面朝側留白）")
+            r = 0.0
+
+    # 面積保底：至少保留 55% 畫面——不足時等比縮小裁切（不全拒）
+    keep = (100 - l - r) * (100 - t - b) / 100.0
+    if keep < 55.0:
+        clamped.append("面積保底：裁切等比縮小")
+        for _ in range(10):
+            if keep >= 55.0:
+                break
+            l, t, r, b = l * 0.8, t * 0.8, r * 0.8, b * 0.8
+            keep = (100 - l - r) * (100 - t - b) / 100.0
+        if keep < 55.0:
+            return {"needs_crop": False,
+                    "crop": {"left": 0, "top": 0, "right": 0, "bottom": 0},
+                    "subject_bbox": subject_bbox, "reason": "裁切後畫面不足55%，保守不裁",
+                    "clamped": clamped + ["全部還原（面積保底）"], "faces": faces}
+
+    meaningful = max(l, t, r, b) >= 1.5
+    # 7B 常把 needs_crop flag 寫錯（理由描述要裁、flag 卻 false）
+    # → 「有實際裁切值」即視為需要裁
+    return {
+        "needs_crop": bool(meaningful),
+        "crop": {"left": round(l, 1), "top": round(t, 1),
+                 "right": round(r, 1), "bottom": round(b, 1)},
+        "subject_bbox": subject_bbox,
+        "reason": str(data.get("reason", "")).strip()[:40],
+        "clamped": clamped,
+        "faces": faces,
+        "kind": kind,
+    }
+
+
+def _thirds_suggested_crop(subject_bbox: list[float]) -> dict:
+    """三分點規則：主體中心偏離最近三分交點 >6%（百分點）才建議裁切。
+
+    原理：裁對側把主體推向目標三分點。解聯立方程式：
+      crop right R: cx/(100-R) = tx/100 → R = 100 - 100*cx/tx
+      crop left  L: (cx-L)/(100-L) = tx/100 → L = (cx-tx)/(1-tx/100)
+    每邊上限 25%。回傳 {left, top, right, bottom}。
+    """
+    x1, y1, x2, y2 = subject_bbox
+    cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+    tx = 33.0 if cx < 50 else 67.0
+    ty = 33.0 if cy < 50 else 67.0
+    out = {"left": 0.0, "top": 0.0, "right": 0.0, "bottom": 0.0}
+    if cx < tx - 6.0:        # 主體太靠左 → 裁右邊把主體推到右三分點
+        out["right"] = min(25.0, max(0.0, 100.0 - 100.0 * cx / tx))
+    elif cx > tx + 6.0:      # 主體太靠右 → 裁左邊
+        out["left"] = min(25.0, max(0.0, (cx - tx) / (1.0 - tx / 100.0)))
+    if cy < ty - 6.0:        # 主體太靠上 → 裁下邊
+        out["bottom"] = min(25.0, max(0.0, 100.0 - 100.0 * cy / ty))
+    elif cy > ty + 6.0:      # 主體太靠下 → 裁上邊（含 headroom 過多）
+        out["top"] = min(25.0, max(0.0, (cy - ty) / (1.0 - ty / 100.0)))
+    return out
+
+
+def _dead_border_runs(image_bytes: bytes, dead_std: float = 3.5,
+                      min_run: float = 20.0, max_cut: float = 25.0) -> dict:
+    """量測下/左/右三邊的「死空間」：從邊界往內逐 5% 帶掃描，局部細節(std)過低就算死帶。
+
+    qwen 7B 給得出主體框/面朝，但 crop 數字不穩（語義說要裁、數字給 0）。
+    這裡客觀量測：某邊死帶連續 ≥20% 且細節極低(std<3.5) → 裁 min(死帶, 25%)。
+    注意：上邊（headroom/天空負空間）不在此列——天空平滑是構圖意圖，亂裁會傷畫面；
+    上裁一律由 qwen 數字決定（且受主體框保護夾限制）。
+    實測門檻依據：合成模糊死前景帶 std≈2.8-3.3；正常路面帶 std≈14-22。
+    """
+    import cv2 as _cv2
+    import numpy as _np
+    from PIL import Image as _PIL
+    try:
+        arr = _np.asarray(_PIL.open(io.BytesIO(image_bytes)).convert("L"))
+    except Exception:
+        return {"left": 0, "top": 0, "right": 0, "bottom": 0}
+    h, w = arr.shape[:2]
+    g = arr.astype(_np.float32)
+    m = _cv2.blur(g, (9, 9))
+    m2 = _cv2.blur(g * g, (9, 9))
+    std = _np.sqrt(_np.maximum(m2 - m * m, 0))
+
+    def clampi(v, hi):
+        return max(0, min(hi, int(v)))
+
+    def strip_std(y0, y1, x0, x1):
+        return float(std[clampi(y0, h):clampi(y1, h),
+                          clampi(x0, w):clampi(x1, w)].mean())
+
+    def scan(horiz_from_edge, horiz_inner, vert_dim, is_left_or_top):
+        """horiz_*: 沿掃描方向的維度資訊；回傳死帶長度(%)."""
+        run = 0.0
+        step = 5.0
+        while run + step <= max_cut + 5.0:
+            a, b = run, run + step
+            if is_left_or_top:
+                y0, y1 = 0, h
+                x0 = a / 100.0 * vert_dim
+                x1 = b / 100.0 * vert_dim
+            else:
+                y0, y1 = 0, h
+                x1 = vert_dim - a / 100.0 * vert_dim
+                x0 = vert_dim - b / 100.0 * vert_dim
+            s = strip_std(y0, y1, x0, x1)
+            if s > dead_std:
+                break
+            run += step
+        if run < min_run:
+            return 0.0
+        return min(run, max_cut)
+
+    left = scan(None, None, w, True)
+    right = scan(None, None, w, False)
+
+    def scan_v(is_top):
+        run = 0.0
+        step = 5.0
+        while run + step <= max_cut + 5.0:
+            a, b = run, run + step
+            if is_top:
+                y0, y1 = a / 100.0 * h, b / 100.0 * h
+            else:
+                y1 = h - a / 100.0 * h
+                y0 = h - b / 100.0 * h
+            s = strip_std(y0, y1, 0, w)
+            if s > dead_std:
+                break
+            run += step
+        if run < min_run:
+            return 0.0
+        return min(run, max_cut)
+
+    top = 0.0  # 上邊不自動裁（見 docstring）：headroom 交給 qwen
+    bottom = scan_v(False)
+    return {"left": round(left, 1), "top": round(top, 1),
+            "right": round(right, 1), "bottom": round(bottom, 1)}
+
+
+def apply_crop_pct(bgr, crop: dict):
+    """crop 百分比 → 實際裁切（回傳 (新bgr, 實際各邊px) 或 (None, None)。"""
+    import cv2 as _cv2
+    h, w = bgr.shape[:2]
+    l = int(round(crop.get("left", 0) / 100.0 * w))
+    t = int(round(crop.get("top", 0) / 100.0 * h))
+    r = int(round(crop.get("right", 0) / 100.0 * w))
+    b = int(round(crop.get("bottom", 0) / 100.0 * h))
+    if (w - l - r) < w * 0.4 or (h - t - b) < h * 0.4:
+        return None, None
+    out = bgr[t:h - b, l:w - r]
+    if out.size == 0:
+        return None, None
+    return out.copy(), (l, t, r, b)
+
+
+def _norm_bbox_pct(bbox, crop_w: int, crop_h: int) -> Optional[list[float]]:
+    """bbox 可能是百分比(0-100)也可能是像素——自動偵測並統一成百分比。
+
+    qwen2.5vl 常無視格式指示回像素座標（本輪實測），必須相容。
+    """
+    try:
+        x1, y1, x2, y2 = (float(bbox[0]), float(bbox[1]),
+                          float(bbox[2]), float(bbox[3]))
+    except (TypeError, ValueError, IndexError):
+        return None
+    # 像素特徵：任一值 > 100（百分比不可能）
+    if x2 > 100 or y2 > 100 or x1 > 100 or y1 > 100:
+        x1, y1 = x1 / crop_w * 100, y1 / crop_h * 100
+        x2, y2 = x2 / crop_w * 100, y2 / crop_h * 100
+    if not (0 <= x1 < x2 <= 100 and 0 <= y1 < y2 <= 100):
+        return None
+    if (x2 - x1) * (y2 - y1) > 70 * 70:
+        return None  # 太大：八成框到主體
+    # 長寬比過濾：VLM 常幻覺出「蓋在主體上的長條圍籬」
+    bw, bh = x2 - x1, y2 - y1
+    if max(bw, bh) / max(min(bw, bh), 0.5) > 4.5 and bw * bh > 40:
+        return None
+    return [x1, y1, x2, y2]
+
+
+def verify_objects_quadrants(image_bytes: bytes,
+                             model: str = DEFAULT_MODEL) -> Optional[dict]:
+    """四象限放大複查：全圖探測看不清的小雜物（圍籬/錐/桶…）。
+
+    每象限裁切放大後送 VLM，bbox 統一換算回全圖百分比。回傳 {"items": [...]}。
+    """
+    from PIL import Image as _PIL
+
+    try:
+        img = _PIL.open(io.BytesIO(image_bytes)).convert("RGB")
+    except Exception:
+        return None
+    W, H = img.size
+    quads = [
+        (0, 0, int(W * 0.55), int(H * 0.55)),
+        (int(W * 0.45), 0, W, int(H * 0.55)),
+        (0, int(H * 0.45), int(W * 0.55), H),
+        (int(W * 0.45), int(H * 0.45), W, H),
+    ]
+    items = []
+    for qx1, qy1, qx2, qy2 in quads:
+        crop = img.crop((qx1, qy1, qx2, qy2))
+        scale = 2.0
+        if max(crop.size) * scale > 1600:
+            scale = 1600 / max(crop.size)
+        crop = crop.resize((int(crop.width * scale), int(crop.height * scale)),
+                           _PIL.LANCZOS)
+        buf = io.BytesIO()
+        crop.save(buf, "JPEG", quality=92)
+        data = _ask(buf.getvalue(), QUAD_PROMPT, model)
+        if not data:
+            continue
+        raw = data.get("items", [])
+        if not isinstance(raw, list):
+            continue
+        for it in raw:
+            if not isinstance(it, dict):
+                continue
+            bbox = _norm_bbox_pct(it.get("bbox"), crop.width, crop.height)
+            if bbox is None:
+                continue
+            # 裁切座標 → 全圖百分比
+            cw, ch = qx2 - qx1, qy2 - qy1
+            fx1 = (qx1 + bbox[0] / 100 * cw) / W * 100
+            fy1 = (qy1 + bbox[1] / 100 * ch) / H * 100
+            fx2 = (qx1 + bbox[2] / 100 * cw) / W * 100
+            fy2 = (qy1 + bbox[3] / 100 * ch) / H * 100
+            # 去重（與已有項 IoU 高就跳過）
+            dup = False
+            for ex in items:
+                ix1 = max(fx1, ex["bbox_pct"][0]); iy1 = max(fy1, ex["bbox_pct"][1])
+                ix2 = min(fx2, ex["bbox_pct"][2]); iy2 = min(fy2, ex["bbox_pct"][3])
+                inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
+                a1 = (fx2 - fx1) * (fy2 - fy1)
+                a2 = (ex["bbox_pct"][2] - ex["bbox_pct"][0]) * \
+                     (ex["bbox_pct"][3] - ex["bbox_pct"][1])
+                if inter / (a1 + a2 - inter + 1e-9) > 0.4:
+                    dup = True
+                    break
+            if not dup:
+                items.append({"desc": str(it.get("desc", "雜物")).strip()[:15],
+                              "bbox_pct": [fx1, fy1, fx2, fy2]})
+    return {"items": items[:4]}
+
+
+def verify_objects(image_bytes: bytes, model: str = DEFAULT_MODEL) -> Optional[dict]:
+    """清場後的「任意干擾物」複查（VLM 指認+框）。回傳 {"items": [...]} 或 None。"""
+    data = _ask(image_bytes, VERIFY_OBJECTS_PROMPT, model)
+    if not data:
+        return None
+    items = []
+    raw = data.get("items", data if isinstance(data, list) else [])
+    if not isinstance(raw, list):
+        raw = []
+    for it in raw:
+        if not isinstance(it, dict):
+            continue
+        bbox = it.get("bbox")
+        if isinstance(bbox, str):
+            import re as _re
+            nums = _re.findall(r"[\d.]+", bbox)
+            bbox = [float(n) for n in nums[:4]] if len(nums) >= 4 else None
+        if not isinstance(bbox, (list, tuple)) or len(bbox) < 4:
+            continue
+        try:
+            x1, y1, x2, y2 = (float(bbox[0]), float(bbox[1]),
+                              float(bbox[2]), float(bbox[3]))
+        except (TypeError, ValueError):
+            continue
+        # 合理性檢查：0-100、有面積、不超過全圖 90%
+        if not (0 <= x1 < x2 <= 100 and 0 <= y1 < y2 <= 100):
+            continue
+        if (x2 - x1) * (y2 - y1) > 90 * 90:
+            continue
+        items.append({
+            "desc": str(it.get("desc", "雜物")).strip()[:15],
+            "bbox_pct": [x1, y1, x2, y2],
+        })
+    return {"items": items}
+
+
+def verify_clutter(image_bytes: bytes, model: str = DEFAULT_MODEL) -> Optional[dict]:
+    """清理後的殘留檢查（連邊緣半截物體都抓）。回傳：
+    {"remaining": [...], "location": "...", "desc": "..."} 或 None。"""
+    data = _ask(image_bytes, VERIFY_PROMPT, model)
+    if not data:
+        return None
+    return {
+        "remaining": [c for c in (data.get("remaining") or [])
+                      if isinstance(c, str) and c in ALLOW_KEYS],
+        "location": str(data.get("location", "無")).strip()[:6],
+        "desc": str(data.get("desc", "")).strip()[:40],
+    }
+
+
+def _as_bool(v, default=False) -> bool:
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, str):
+        s = v.strip().lower()
+        if s in ("true", "yes", "1", "是"):
+            return True
+        if s in ("false", "no", "0", "否"):
+            return False
+    return default
+
+
+def score_image(image_bytes: bytes, model: str = DEFAULT_MODEL) -> Optional[dict]:
+    """相容舊介面：只回 {"score", "reasons"}。"""
+    r = analyze_photo(image_bytes, model)
+    if r is None:
+        return None
+    return {"score": r["total"], "reasons": r["reasons"]}
+
+
+def ImageOps_exif_transpose(img):
+    """EXIF 方向校正（Pillow 9.x 相容包裝）。"""
+    try:
+        from PIL import ImageOps
+        return ImageOps.exif_transpose(img)
+    except Exception:
+        return img

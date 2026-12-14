@@ -337,13 +337,18 @@ def _remove_distractors_gdino(bgr, protect_boxes_px=None, protect_masks=None,
         cat = obj["category"]
         bw_pct, bh_pct = box[2] - box[0], box[3] - box[1]
         area_pct = bw_pct * bh_pct / 100.0  # 佔畫面百分比（0-100 座標下 /100）
+        offcenter_big = False
         if cat == "person":
             if not allow_persons:
                 print(f"[GDINO] 跳過人物（本模式不移除人物）: {obj['desc']} {box}")
                 continue
             # 邊緣只看左/右/上緣被切；底緣是正常站立，不算邊緣路人
             edge_touch = box[0] <= 2.0 or box[2] >= 98.0 or box[1] <= 1.0
-            if bh_pct >= 15.0 and not edge_touch:
+            _cxp = (box[0] + box[2]) / 200.0
+            # 偏心大人物（cx>0.80 或 <0.20，如 ig11 主體後右側女子）：不直接以前景規則跳過，
+            # 改由 SAM 遮罩與保護主體輪廓的重疊裁決（YOLO 已保護者遮罩重疊必然高、會被擋下）
+            offcenter_big = bh_pct >= 15.0 and not edge_touch and (_cxp > 0.80 or _cxp < 0.20)
+            if bh_pct >= 15.0 and not edge_touch and not offcenter_big:
                 print(f"[GDINO] 跳過前景大人物保護: {obj['desc']} {box}（h={bh_pct:.1f}%）")
                 continue
         if cat == "vehicle":
@@ -368,7 +373,13 @@ def _remove_distractors_gdino(bgr, protect_boxes_px=None, protect_masks=None,
         item_area = max(1.0, (px_box[2] - px_box[0]) * (px_box[3] - px_box[1]))
         thresh = {"person": 0.30, "vehicle": 0.30, "cone": 0.20, "barrier": 0.10}.get(cat, 0.30)
         skip = False
-        for pb in prot_px:
+        if offcenter_big:
+            # 偏心大人物站在主體 bbox 範圍內時矩形重疊必然偏高，改信 SAM 像素級遮罩檢查（下方）
+            print(f"[GDINO] 偏心大人物改由 SAM 遮罩裁決（略過矩形重疊檢查）: {obj['desc']} {box}")
+            prot_px_check = []
+        else:
+            prot_px_check = prot_px
+        for pb in prot_px_check:
             ix1, iy1 = max(px_box[0], pb[0]), max(px_box[1], pb[1])
             ix2, iy2 = min(px_box[2], pb[2]), min(px_box[3], pb[3])
             inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
@@ -518,8 +529,8 @@ def _qwen_is_passerby(bgr: np.ndarray, box) -> bool:
 def _collect_protected_people(bgr, keep_all: bool = False):
     """Muse 2026-12-14 09:42 第 2 項：前景保護、背景小人物/邊緣路人明確移除。
 
-    - 前景大人物（h>25% 或面積>3%）→ 保護
-    - 大人物框內碎片（覆蓋 >50%）→ 保護（主體的手/頭/身體碎片）
+    - 前景大人物（h>25% 或面積>3%）→ 保護，但限「中央 或 最大偵測」；偏心非最大大框須 qwen 明確 PASSERBY 才移除（2026-12-14 Muse 確認 ig11 右側路人）
+    - 大人物框內碎片（覆蓋 >50%，僅對上開真主體大框計）→ 保護（主體的手/頭/身體碎片）
     - 背景小人物（h<15%）或邊緣路人 → 預設移除；qwen 明確 SUBJECT 才保護
     - 其餘中等人物：qwen 明確 PASSERBY 才移除，不確定→保護
     - 密集人群（>=20 人或預估移除遮罩>25%）：只修「前景大路人」
@@ -549,17 +560,26 @@ def _collect_protected_people(bgr, keep_all: bool = False):
         removable = []
         meta = {"dense": False, "dense_ratio": 0.0}
     else:
-        big_boxes = [f["box"] for f in uniq
-                     if (not metrics[tuple(int(v) for v in f["box"])][4])
-                     and (metrics[tuple(int(v) for v in f["box"])][0] > 0.25
-                          or metrics[tuple(int(v) for v in f["box"])][1] > 0.03)]
+        # 真正主體大框：前景大人物中「位於中央」或「面積最大者」才自動保護並作為碎片覆蓋來源。
+        # 右側偏心大框（如 ig11 cx=0.84 的背景人物，面積僅次於主體）不等同前景主體：
+        # 不自動保護、也不作為 cover 來源，交給下方 qwen PASSERBY 裁決（沒把握仍保護）。
+        _largest_key = tuple(int(v) for v in uniq[0]["box"]) if uniq else None
+        big_boxes = []
+        for f in uniq:
+            _h, _a, _cx, _cy, _e = metrics[tuple(int(v) for v in f["box"])]
+            _central = (0.25 <= _cx <= 0.75) and (0.15 <= _cy <= 0.90)
+            _big = ((_h > 0.25) or (_a > 0.03)) and not _e
+            _is_largest = tuple(int(v) for v in f["box"]) == _largest_key
+            if _big and (_central or _is_largest):
+                big_boxes.append(f["box"])
         protected, removable = [], []
         for f in uniq:
             h_r, a_r, cx, cy, edge = metrics[tuple(int(v) for v in f["box"])]
             big = ((h_r > 0.25) or (a_r > 0.03)) and not edge  # 前景大人物才自動保護；邊緣大框多是路人被切邊
             central = (0.25 <= cx <= 0.75) and (0.15 <= cy <= 0.90)
+            is_largest = tuple(int(v) for v in f["box"]) == _largest_key
             cover = max([_cover_frac(f["box"], b) for b in big_boxes] or [0.0])
-            if big or cover > 0.50:
+            if (big and (central or is_largest)) or cover > 0.50:
                 protected.append(f)
                 continue
             if edge:
@@ -615,7 +635,21 @@ def _collect_protected_people(bgr, keep_all: bool = False):
     faces = []
     for p in box_src:
         x1, y1, x2, y2 = [float(v) for v in p["box"]]
-        faces.append([x1, y1, x2, y1 + (y2 - y1) * 0.25])
+        _fb = [x1, y1, x2, y1 + (y2 - y1) * 0.25]
+        # 臉部框精修：用人物分割遮罩在 bbox 上 1/4 的實際頭部範圍（外擴 6px）。
+        # 舊法整條 bbox 上緣矩形會把主體頭旁背景也算臉部，誤擋右側路人移除
+        # （ig11 女性/豹紋路人遮罩只碰到矩形角落、離真臉數百 px）。無遮罩時退回整條矩形。
+        _mk = p.get("mask")
+        if _mk is not None:
+            _mm = (np.asarray(_mk) > 0)
+            if _mm.shape[:2] == (H, W) and _mm.any():
+                _top = int(y1 + (y2 - y1) * 0.25)
+                _head = _mm[int(y1):_top, int(x1):int(x2)]
+                _ys, _xs = np.where(_head)
+                if len(_xs) >= 30:
+                    _fb = [max(0.0, x1 + _xs.min() - 6), y1,
+                           min(float(W), x1 + _xs.max() + 6), y1 + min(_top - y1, _ys.max() + 1)]
+        faces.append(_fb)
     declutter.face_boxes = faces
     declutter.protect_boxes_px = [p["box"] for p in box_src]
     # 供驗收量測：只含真正保護的前景主體遮罩（密集人群的遠處氛圍人物不算保護區）

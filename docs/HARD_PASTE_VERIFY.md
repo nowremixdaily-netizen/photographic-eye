@@ -290,3 +290,41 @@ qwen 標記機率性不穩（同圖每輪清單不同）→ 改用 Grounding DIN
 - Grounding DINO tiny 對小錐體/遠處路人靈敏度有限；提示詞加 `person` 是因 `passerby` 在 ig11 只標得到主體（邊緣路人靠 person 提示＋保護過濾裁決）。
 - SAM box-prompt 對「整段橫帶護欄」只分割帶內主要結構（ig17 遮罩 ~8% 單圖測試），未分割到的殘段靠後續 residue/YOLO 通道補，不保證單輪清淨。
 - 高瘦前景圍籬/欄杆列為場景設施不清除（與既有 RES_NO 一致）；若 Muse 要清這類物件需另定規則。
+
+
+---
+
+# ig11 右側路人未移除追查（2026-12-14 23:47 Muse 確認）
+
+## 1) Grounding DINO 是否已安裝載入：是
+
+- 模型：`IDEA-Research/grounding-dino-tiny`（transformers 5.27.1，`AutoModelForZeroShotObjectDetection`），快取於 `%USERPROFILE%\.cache\huggingface\hub\models--IDEA-Research--grounding-dino-tiny`；SAM 權重 `sam2.1_b.pt`（154.4MB）在專案根目錄。
+- 每輪執行 log 均有 `[GDINO] 載入完成 IDEA-Research/grounding-dino-tiny device=cuda`、`[SAM] 載入完成 ...sam2.1_b.pt`。
+
+## 2) ig11 原圖 GDINO 偵測清單（閾值 0.30、NMS 後）與處置
+
+| 類別 | 座標 % [x1,y1,x2,y2] | 分數 | 處置 |
+|---|---|---|---|
+| person | [37.8,32.5,84.3,99.9] | 0.631 | 前景主體本體 → 保護跳過 |
+| person | [72.4,45.1,95.7,99.9] | 0.463 | 主體後方女子 → SAM 遮罩與主體重疊 44% → 安全跳過（見 §4） |
+| person | [83.3,35.8,99.9,97.5] | 0.462 | 右側豹紋路人 → 已移除（YOLO 4 個相關偵測＋GDINO SAM 補修） |
+| barrier | [23.9,66.7,39.7,99.8] | 0.371 | 非貼邊欄杆 → 跳過 |
+| person | [95.5,41.7,100.0,46.1] | 0.342 | 右上碎片 → SAM 遮罩與保護主體重疊 51% → 跳過（YOLO 已移除本體） |
+| guardrail | [0.9,66.9,49.6,99.8] | 0.335 | 非橫帶欄杆（寬高比1.5）→ 跳過 |
+| person | [93.1,51.7,100.0,97.5] | 0.311 | 豹紋路人子框 → 重疊跳過 |
+
+## 3) 右側路人原本未移除的根因與修正（只重跑 ig11，未重跑 ig17）
+
+1. YOLO 右側大框 #1（[788,656,1035,1429]，h=53.7%、cx=0.84）被「非邊緣大人物自動保護」，且其碎片框 #2/#3 因覆蓋 >50% 連鎖保護，GDINO 豹紋框又因與保護框重疊 >30% 被擋。
+   - 修正（`_collect_protected_people`）：大人物自動保護限「中央（cx 0.25–0.75）或最大偵測」；偏心非最大大框不自動保護、不作 cover 來源，須 qwen 明確 PASSERBY 才移除（ig11 #1 的 qwen 裁決為 PASSERBY；注意 qwen 對主體裁切圖也判 PASSERBY，故輔以「最大偵測」豁免保住主體）。
+2. 移除時 `declutter._apply_face_protection` 用 bbox 上 1/4 整條矩形（x408–908）判臉，豹紋 SAM 遮罩只碰矩形右上角 105px（真臉在 x~545–660）即整塊拒絕。
+   - 修正：臉部框改為人物分割遮罩在上 1/4 的實際頭部外接範圍（外擴 6px），無遮罩退回矩形；真臉零容忍不變。
+3. GDINO 通道：偏心大人物（cx>0.80）改由 SAM 遮罩與主體輪廓重疊裁決（像素級）。
+
+## 4) 修正後只跑 ig11 結果
+
+- YOLO：偵測 5、保護 1（主體）、移除 4 位（右側豹紋路人本體＋碎片，分割遮罩移除）。
+- GDINO（清理後圖）：偵測 5 個 — person 主體 0.640 跳過、person 女子 0.381（SAM 遮罩重疊 44% 跳過）、barrier 0.375 跳過、person 豹紋殘段 0.372 → SAM 移除、guardrail 0.321 跳過。
+- 總移除：4 路人（YOLO）＋1 背景路人（GDINO+SAM），遮罩 **9.04%**，保護區∩遮罩 **0px**、臉部∩遮罩 **0px**（精修臉部框）。目視：主體與左下圍籬完整，右側豹紋路人已清除（右緣留深色修補痕）。
+- 未清除者：主體後方女子——實測 SAM box/點提示遮罩皆與主體手臂合併（重疊 40–44%），保護機制正確擋下；硬移除會傷主體手臂，故保留並如實回報。
+- Log：`%TEMP%\opencode\ig11_confirm3.log`。

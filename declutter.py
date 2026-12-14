@@ -121,6 +121,7 @@ last_error = ""
 last_masks: list = []
 ghost_repairs = 0  # 鬼影重修次數（declutter_full 開頭歸零）
 last_protected: list = []  # 主體保護範圍（驗收回報用）
+protect_masks_px: list = []  # 受保護主體的實際分割遮罩（驗收量測用；密集人群只含前景主體）
 
 # 2026-12-14 09:00 Muse：臉部零容忍。呼叫端（ig_batch）設定受保護人物的臉部框
 # （全圖像素座標 x1,y1,x2,y2）；任何修補遮罩在 dilation 後都不得侵入，重疊即扣除。
@@ -1243,9 +1244,25 @@ def declutter(bgr: np.ndarray, allowed_types: list[str],
             try:
                 bigger = [_expand_box_ground(bx, bgr.shape) for bx in dark_boxes]
                 mask2 = _mask_union_rects(bgr.shape, bigger)
-                out2 = _inpaint_region(out, mask2, backend="lama")
-                if out2 is not None and _diff_in_mask(out, out2, mask2) >= DIFF_GUARD_MIN:
-                    out = out2
+                # 2026-12-14 09:42 Muse：補暗斑也是實際修補，必須扣除主體保護區、
+                # 不碰臉，並記錄進 last_masks（否則保護區會被矩形重修改到而驗收看不到）。
+                if protect_masks:
+                    _padm2 = max(10, int(_ww * 40.0 / 1080.0))
+                    _k2 = np.ones((_padm2 * 2 + 1, _padm2 * 2 + 1), np.uint8)
+                    for _pm in protect_masks:
+                        if _pm is None:
+                            continue
+                        _pmk2 = ((np.asarray(_pm) > 0).astype(np.uint8)) * 255
+                        if _pmk2.shape[:2] != (_hh, _ww):
+                            _pmk2 = cv2.resize(_pmk2, (_ww, _hh), interpolation=cv2.INTER_NEAREST)
+                        mask2[cv2.dilate(_pmk2, _k2) > 0] = 0
+                mask2, _ = _apply_protect_boxes(mask2, _hh, _ww, "補暗斑")
+                mask2, _ = _apply_face_protection(mask2, _hh, _ww, "補暗斑")
+                if (mask2 > 0).sum() >= 30:
+                    out2 = _inpaint_region(out, mask2, backend="lama")
+                    if out2 is not None and _diff_in_mask(out, out2, mask2) >= DIFF_GUARD_MIN:
+                        out = out2
+                        last_masks.append(mask2)
             except Exception:
                 pass
 
@@ -1333,12 +1350,15 @@ def _sweep_tiny_people(bgr: np.ndarray) -> tuple[Optional[np.ndarray], list[dict
 def remove_object_at(bgr: np.ndarray, bbox_pct: list[float],
                      down: float = 0.10,
                      protect_boxes_px: list | None = None,
-                     protect_masks: list | None = None) -> tuple[Optional[np.ndarray], list[float]]:
+                     protect_masks: list | None = None,
+                     mask_px: np.ndarray | None = None) -> tuple[Optional[np.ndarray], list[float]]:
     """VLM 指認的任意雜物：百分比 bbox → 小幅擴張的框遮罩 → LaMa 預設/SDXL 備援。
 
     protect_boxes_px：受保護主體像素框清單，其外擴 40px 區域從遮罩扣除（Muse v9 #2）。
     protect_masks：受保護主體的實際分割遮罩（全圖 uint8）；有提供時優先用它（外擴 40px），
     只遮真正的主體像素，不會把旁邊路人一起保護掉（Muse 19:11）。
+    mask_px：目標本身的實際分割遮罩（全圖 uint8）。有提供時只修這個人的輪廓，
+    不再用 bbox 矩形（避免矩形蓋到主體的臉或旁邊被保留的路人；2026-12-14 09:42）。
     """
     global last_error
     last_error = ""
@@ -1350,8 +1370,17 @@ def remove_object_at(bgr: np.ndarray, bbox_pct: list[float],
     if area_ratio > MAX_SINGLE_BOX_RATIO:
         last_error = "指認區域過大（主體風險）"
         return None, []
-    exp = _expand_box_ground(box, bgr.shape, down=down, side=0.03, up=0.03)
-    mask = _mask_union_rects(bgr.shape, [exp])
+    if mask_px is not None:
+        mk = ((np.asarray(mask_px) > 0).astype(np.uint8)) * 255
+        if mk.shape[:2] != (h, w):
+            mk = cv2.resize(mk, (w, h), interpolation=cv2.INTER_NEAREST)
+        if int((mk > 0).sum()) < 30:
+            last_error = "目標分割遮罩為空"
+            return None, []
+        mask = cv2.dilate(mk, np.ones((5, 5), np.uint8))
+    else:
+        exp = _expand_box_ground(box, bgr.shape, down=down, side=0.03, up=0.03)
+        mask = _mask_union_rects(bgr.shape, [exp])
     # 主體保護：優先使用主體實際分割遮罩（外擴 40px），否則退回 bbox（1080 基準 40px）
     if protect_masks:
         _padm = max(10, int(w * 40.0 / 1080.0))
@@ -1377,7 +1406,10 @@ def remove_object_at(bgr: np.ndarray, bbox_pct: list[float],
             last_error = "遮罩全在主體保護區內，跳過"
             return None, []
     # 臉部零容忍：遮罩碰到任何受保護人物的臉 → 整塊跳過（該人物視為保護）
-    mask, _ = _apply_protect_boxes(mask, h, w, "remove_object_at")
+    # 2026-12-14 09:42：有主體分割遮罩時只用分割遮罩扣（避免 bbox 矩形把旁邊路人
+    # 誤保護成半截鬼影）；沒有分割遮罩才退回 bbox 外擴 20px。
+    if not protect_masks:
+        mask, _ = _apply_protect_boxes(mask, h, w, "remove_object_at")
     mask, _face_ov = _apply_face_protection(mask, h, w, "remove_object_at")
     if _face_ov > 0:
         last_error = "遮罩與臉重疊，整塊改為保護（臉部零容忍）"

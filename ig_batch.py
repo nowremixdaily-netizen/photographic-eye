@@ -12,6 +12,7 @@
   ig03：強制下裁 18%（煙火完整保留、四邊留邊由主體夾保證煙火區不被切）
 """
 import io
+import os
 import sys
 import time
 import base64
@@ -133,175 +134,204 @@ def _cover_frac(a, b):
     return inter / (aa + 1e-9)
 
 
-# --- Muse 2026-12-14 第4項：qwen 直接標記干擾物（YOLO 無路障/護欄/三角錐類別）---
-# 流程：照片 → qwen2.5vl 輸出干擾物 bbox 清單（三角錐/護欄/路障/背景路人/車輛）
-#       → 座標正規化 → 保護區過濾 → declutter.remove_object_at 轉遮罩並 inpaint。
-# 前景大人物保護規則不變：人物類須為背景小人物（h<15%）或邊緣被切路人，且不得與保護區重疊；
-# remove_object_at 內建保護遮罩扣除（外擴 40px）與臉部零容忍，遮罩不得侵入保護區。
+# --- Muse 2026-12-14 第5項：Grounding DINO（文字提示偵測）+ SAM 分割遮罩，取代第4項 qwen 標記 ---
+# 流程：照片 → Grounding DINO 以文字提示偵測干擾物（barrier / traffic cone / passerby / car / motorcycle 等）
+#       → 保護區過濾（前景大人物保護規則不變）→ SAM 以偵測框提示分割出物件遮罩
+#       → declutter.remove_object_at(mask_px=SAM 遮罩）扣除保護區後 inpaint。
+# qwen 標記機率性不穩已停用；模型下載失敗只回報錯誤，不退回 qwen 標記。
 
+GDINO_MODEL_ID = "IDEA-Research/grounding-dino-tiny"
+GDINO_PROMPT = "barrier . traffic cone . guardrail . roadblock . passerby . person . car . motorcycle ."
+GDINO_THRESHOLD = 0.30
+SAM_WEIGHTS_NAME = "sam2.1_b.pt"
 
-def _qwen_parse_items(raw):
-    """容忍 qwen 回覆：{"items":[...]}、純陣列 [...][...]、程式碼圍欄、尾端截斷的單項 JSON。"""
-    if not raw:
-        return []
-    text = raw.strip()
-    candidates = []
-    mobj = re.search(r"\{[\s\S]*\}", text)
-    marr = re.search(r"\[[\s\S]*\]", text)
-    if mobj:
-        candidates.append(mobj.group(0))
-    if marr:
-        candidates.append(marr.group(0))
-    for cand in candidates:
-        try:
-            parsed = json.loads(cand)
-        except Exception:
-            continue
-        if isinstance(parsed, list):
-            return [it for it in parsed if isinstance(it, dict)]
-        if isinstance(parsed, dict):
-            items = parsed.get("items") or []
-            if isinstance(items, list):
-                return [it for it in items if isinstance(it, dict)]
-    # 整體解析失敗（例如最後一項被截斷）→ 逐個撈 {...} 小物件
-    out = []
-    for m in re.finditer(r"\{[^{}]*\}", text):
-        try:
-            it = json.loads(m.group(0))
-        except Exception:
-            continue
-        if isinstance(it, dict) and any(k in it for k in ("bbox", "bbox_2d", "box", "bbox_pct")):
-            out.append(it)
-    return out
+_gdino = None          # (processor, model, device)
+_gdino_error = ""
+_sam = None
+_sam_error = ""
 
 
 def _distractor_category(desc, category=""):
-    t = f"{category} {desc}".lower()
-    if any(k in t for k in ("passerby", "pedestrian", "background person", "edge person",
-                            "person", "路人", "背景人物", "行人")):
+    t = f"{category} {desc}".lower().strip()
+    if any(k in t for k in ("passerby", "pedestrian", "person", "路人", "行人")):
         return "person"
-    if any(k in t for k in ("vehicle", "car", "truck", "bus", "motorcycle", "bicycle",
+    if any(k in t for k in ("motorcycle", "vehicle", "car", "truck", "bus", "bicycle",
                             "車輛", "汽車", "機車")):
         return "vehicle"
     if any(k in t for k in ("cone", "三角錐", "交通錐", "安全錐")):
         return "cone"
-    if any(k in t for k in ("guardrail", "barrier", "barricade", "roadblock", "fence",
-                            "railing", "護欄", "路障", "圍欄", "柵欄", "欄杆", "拒馬", "水馬")):
+    if any(k in t for k in ("barrier", "guardrail", "roadblock", "barricade", "fence",
+                            "railing", "護欄", "路障", "圍欄", "柵欄", "欄杆")):
         return "barrier"
     return ""
 
 
-def _detect_distractors_qwen(bgr, _attempt=0):
-    """Muse 2026-12-14 第4項：qwen2.5vl 直接標記干擾物，回傳 [{desc, category, bbox_pct}]。
-
-    座標說明：實測 qwen 回傳的是「送出圖」的像素座標（bbox_2d），少數情況回 0-100 百分比；
-    大於 100 者一律依送出圖寬高換算成百分比，小於等於 100 者視為百分比。
-    """
-    H, W = bgr.shape[:2]
-    small = bgr
-    sw, sh = W, H
-    max_side = 1280
-    if max(H, W) > max_side:
-        scale = max_side / max(H, W)
-        sw, sh = int(W * scale), int(H * scale)
-        small = cv2.resize(bgr, (sw, sh), interpolation=cv2.INTER_AREA)
-    ok, buf = cv2.imencode(".jpg", small)
-    if not ok:
-        return []
-    b64 = base64.b64encode(buf.tobytes()).decode()
-    prompt = (
-        "Mark every distracting object in this photo that should be removed: traffic cones, guardrails, "
-        "barriers, roadblocks, barricades, fences/railings, any background passerby person (small, distant, "
-        "or cut off at the left/right edge - NOT the large main subject in the foreground), and background "
-        "vehicles (not a vehicle that is the main subject). "
-        "For each object output bbox_2d in pixel coordinates of the image as [x_min,y_min,x_max,y_max]. "
-        "Return ONLY JSON: {\"items\":[{\"desc\":\"...\",\"bbox_2d\":[x_min,y_min,x_max,y_max]}]}. "
-        "List each cone/person/vehicle separately. Do NOT list the large foreground main person. "
-        "If none, return {\"items\":[]}. Do not include buildings, trees, signs, sky."
-    )
+def _get_gdino():
+    """lazy 載入 Grounding DINO；失敗只記錄錯誤回傳 None（不退回 qwen 標記）。"""
+    global _gdino, _gdino_error
+    if _gdino is not None:
+        return _gdino
+    if _gdino_error:
+        return None
     try:
-        body = json.dumps({
-            "model": "qwen2.5vl:7b", "prompt": prompt, "images": [b64],
-            "stream": False, "options": {"temperature": 0.1, "num_predict": 500},
-        }).encode()
-        req = urllib.request.Request(
-            "http://127.0.0.1:11434/api/generate", data=body,
-            headers={"Content-Type": "application/json"})
-        raw = json.loads(urllib.request.urlopen(req, timeout=600).read().decode()).get("response", "")
+        import torch
+        from transformers import AutoModelForZeroShotObjectDetection, AutoProcessor
+        processor = AutoProcessor.from_pretrained(GDINO_MODEL_ID)
+        model = AutoModelForZeroShotObjectDetection.from_pretrained(GDINO_MODEL_ID)
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        model = model.to(device).eval()
+        _gdino = (processor, model, device)
+        print(f"[GDINO] 載入完成 {GDINO_MODEL_ID} device={device}")
     except Exception as e:
-        print(f"[qwen標記] 偵測失敗（{e}）")
+        _gdino_error = f"{type(e).__name__}: {e}"
+        print(f"[GDINO] 模型載入失敗（{_gdino_error}）→ 本次跳過 GDINO 偵測，不退回 qwen 標記")
+        return None
+    return _gdino
+
+
+def _iou_pct(a, b):
+    ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
+    ix2, iy2 = min(a[2], b[2]), min(a[3], b[3])
+    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    ua = (a[2]-a[0]) * (a[3]-a[1]) + (b[2]-b[0]) * (b[3]-b[1]) - inter
+    return inter / ua if ua > 0 else 0.0
+
+
+def _detect_distractors_gdino(bgr):
+    """Grounding DINO 文字提示偵測，回傳 [{desc, category, bbox_pct, score}]（已 NMS 去重）。"""
+    got = _get_gdino()
+    if got is None:
         return []
-    items = _qwen_parse_items(raw)
-    out = []
-    seen = set()
-    for it in items:
-        desc = str(it.get("desc", "") or "")
-        cat_raw = str(it.get("category", "") or "")
-        category = _distractor_category(desc, cat_raw)
-        if not category:
-            continue  # 非指定類別（建築/樹/招牌等）一律忽略
-        bbox = None
-        for key in ("bbox_2d", "bbox", "box", "bbox_pct"):
-            if isinstance(it.get(key), (list, tuple)) and len(it[key]) >= 4:
-                bbox = it[key]
-                break
-        if bbox is None:
-            continue
+    processor, model, device = got
+    import torch
+    H, W = bgr.shape[:2]
+    pil = Image.fromarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+    try:
+        inputs = processor(images=pil, text=GDINO_PROMPT, return_tensors="pt")
+        inputs = {k: (v.to(device) if hasattr(v, "to") else v) for k, v in inputs.items()}
+        with torch.no_grad():
+            outputs = model(**inputs)
+        post = processor.post_process_grounded_object_detection
         try:
-            x1, y1, x2, y2 = [float(v) for v in bbox[:4]]
-        except Exception:
+            results = post(outputs, inputs["input_ids"], threshold=GDINO_THRESHOLD,
+                           target_sizes=[(H, W)])[0]
+        except TypeError:
+            results = post(outputs, threshold=GDINO_THRESHOLD, target_sizes=[(H, W)])[0]
+    except Exception as e:
+        print(f"[GDINO] 偵測失敗（{type(e).__name__}: {e}）")
+        return []
+    labels = results.get("text_labels") or results.get("labels") or []
+    dets = []
+    for score, label, box in zip(results.get("scores", []), labels, results.get("boxes", [])):
+        lab = str(label).strip()
+        category = _distractor_category(lab)
+        if not category:
+            continue  # 空標籤/非指定類別忽略
+        x1, y1, x2, y2 = [float(v) for v in box.tolist()]
+        pct = [max(0.0, min(100.0, x1 / W * 100.0)), max(0.0, min(100.0, y1 / H * 100.0)),
+               max(0.0, min(100.0, x2 / W * 100.0)), max(0.0, min(100.0, y2 / H * 100.0))]
+        if pct[2] - pct[0] < 0.5 or pct[3] - pct[1] < 0.5:
             continue
-        if max(x1, y1, x2, y2) > 100.0:
-            # 像素座標（相對於送出圖）→ 百分比
-            x1, y1, x2, y2 = x1 / sw * 100.0, y1 / sh * 100.0, x2 / sw * 100.0, y2 / sh * 100.0
-        x1, y1 = max(0.0, min(100.0, x1)), max(0.0, min(100.0, y1))
-        x2, y2 = max(0.0, min(100.0, x2)), max(0.0, min(100.0, y2))
-        if x2 < x1:
-            x1, x2 = x2, x1
-        if y2 < y1:
-            y1, y2 = y2, y1
-        if x2 - x1 < 0.5 or y2 - y1 < 0.5:
-            continue
-        key = tuple(round(v) for v in (x1, y1, x2, y2))
-        if key in seen:
-            continue  # qwen 常重複標同一個物件（同座標不同說法）→ 只留一筆
-        seen.add(key)
-        out.append({"desc": desc[:40] or category, "category": category,
-                    "bbox_pct": [round(x1, 1), round(y1, 1), round(x2, 1), round(y2, 1)]})
-    print(f"[qwen標記] 共 {len(out)} 個：" +
-          ("；".join(f"{o['category']}:{o['desc']}{o['bbox_pct']}" for o in out) or "（無）"))
-    if not out and _attempt == 0:
-        # qwen 偶爾回空清單 → 重試一次（只在完全沒標到時，不增加一般情況延遲）
-        print("[qwen標記] 首輪無標記，重試一次")
-        return _detect_distractors_qwen(bgr, _attempt=1)
-    return out
+        dets.append({"desc": lab, "category": category,
+                     "bbox_pct": [round(v, 1) for v in pct], "score": round(float(score), 3)})
+    # NMS：同類/異名重複框（如 person+passerby 同一框、barrier+guardrail 同一框）只留最高分
+    dets.sort(key=lambda d: -d["score"])
+    kept = []
+    for d in dets:
+        if all(_iou_pct(d["bbox_pct"], k["bbox_pct"]) <= 0.60 for k in kept):
+            kept.append(d)
+    print(f"[GDINO] 偵測 {len(kept)} 個（閾值 {GDINO_THRESHOLD}）：" +
+          ("；".join(f"{d['category']}:{d['desc']}({d['score']}){d['bbox_pct']}" for d in kept) or "（無）"))
+    return kept
 
 
-def _remove_distractors_qwen(bgr, protect_boxes_px=None, protect_masks=None,
-                             allow_persons=True, allow_vehicles=True, marked=None):
-    """把 qwen 標記清單逐個轉遮罩並 inpaint；回傳 (bgr, removed_dict, marked_list)。
+def _get_sam():
+    """lazy 載入 SAM（ultralytics）；失敗只記錄錯誤回傳 None（不退回 qwen 標記/矩形遮罩）。"""
+    global _sam, _sam_error
+    if _sam is not None:
+        return _sam
+    if _sam_error:
+        return None
+    try:
+        from ultralytics import SAM
+        weights = os.path.join(os.path.dirname(os.path.abspath(__file__)), SAM_WEIGHTS_NAME)
+        _sam = SAM(weights)
+        print(f"[SAM] 載入完成 {weights}")
+    except Exception as e:
+        _sam_error = f"{type(e).__name__}: {e}"
+        print(f"[SAM] 模型載入失敗（{_sam_error}）→ 本次跳過 SAM 分割，不退回 qwen 標記")
+        return None
+    return _sam
 
-    保護規則（第4項：前景大人物保護、遮罩不得侵入保護區）：
-    - 與任一保護框重疊佔本體 >30%（人物/車輛）或 >50%（錐體/路障）直接跳過；
+
+def _sam_mask_for_box(bgr, box_px):
+    """SAM 以偵測框提示分割，遮罩裁回框內（外擴少量）；回傳全圖 uint8 遮罩或 None。"""
+    sam = _get_sam()
+    if sam is None:
+        return None
+    H, W = bgr.shape[:2]
+    try:
+        results = sam.predict(bgr, bboxes=[[float(box_px[0]), float(box_px[1]),
+                                             float(box_px[2]), float(box_px[3])]], verbose=False)
+        r = results[0]
+        if r.masks is None or len(r.masks.data) == 0:
+            return None
+        m = (r.masks.data.cpu().numpy()[0] > 0.5)
+    except Exception as e:
+        print(f"[SAM] 分割失敗（{type(e).__name__}: {e}）")
+        return None
+    if m.shape[:2] != (H, W):
+        m = cv2.resize(m.astype(np.uint8), (W, H), interpolation=cv2.INTER_NEAREST) > 0
+    pad = max(8, int(W * 0.01))
+    x1 = max(0, int(box_px[0]) - pad); y1 = max(0, int(box_px[1]) - pad)
+    x2 = min(W, int(round(box_px[2])) + pad); y2 = min(H, int(round(box_px[3])) + pad)
+    clip = np.zeros_like(m)
+    clip[y1:y2, x1:x2] = True
+    m = m & clip
+    if int(m.sum()) < 30:
+        return None
+    return (m.astype(np.uint8)) * 255
+
+
+def _remove_distractors_gdino(bgr, protect_boxes_px=None, protect_masks=None,
+                              allow_persons=True, allow_vehicles=True, marked=None):
+    """GDINO 偵測清單 → 保護過濾 → SAM 遮罩 → inpaint；回傳 (bgr, removed_dict, detected_list)。
+
+    保護規則（第5項：前景大人物保護規則不變、遮罩不得侵入保護區）：
     - 人物類只移除背景小人物（h<15%）或邊緣被切路人，前景大人物一律不碰（allow_persons 關閉時全跳）；
-    - 車輛類面積 >15% 跳過（可能是主體）；單框面積 >20% 一律跳過（remove_object_at 的主體風險上限）；
-    - 最終仍交給 remove_object_at 的分割遮罩扣除（外擴 40px）＋臉部零容忍把關。
+    - 與保護框重疊佔本體 >30%（人物/車輛）、>20%（錐體）或 >10%（路障/護欄）跳過；
+    - 路障/護欄須貼左或右邊且為橫帶（寬 ≥ 2×高；框住畫面的交通設施才清，場景圍籬/前景欄杆不移除，與 RES_NO 精神一致）；
+    - SAM 遮罩與保護主體分割遮罩（外擴約 20px）的重疊 >30% 跳過；
+    - SAM 分不到（空遮罩）就跳過該項，不退回矩形遮罩、不退回 qwen 標記。
     """
     H, W = bgr.shape[:2]
     if marked is None:
-        marked = _detect_distractors_qwen(bgr)
+        marked = _detect_distractors_gdino(bgr)
     if not marked:
         return bgr, {}, marked
     prot_px = list(protect_boxes_px or [])
     prot_masks = list(protect_masks or [])
-    label_map = {"cone": "三角錐(qwen)", "barrier": "護欄路障(qwen)",
-                 "person": "背景路人(qwen)", "vehicle": "車輛(qwen)"}
+    # 保護主體分割遮罩聯集（外擴約 20px），供 SAM 遮罩重疊檢查
+    prot_union = None
+    if prot_masks:
+        prot_union = np.zeros((H, W), np.uint8)
+        _pad = max(5, int(W * 20.0 / 1080.0))
+        _k = np.ones((_pad * 2 + 1, _pad * 2 + 1), np.uint8)
+        for _pm in prot_masks:
+            if _pm is None:
+                continue
+            _pmk = ((np.asarray(_pm) > 0).astype(np.uint8)) * 255
+            if _pmk.shape[:2] != (H, W):
+                _pmk = cv2.resize(_pmk, (W, H), interpolation=cv2.INTER_NEAREST)
+            prot_union = np.maximum(prot_union, cv2.dilate(_pmk, _k))
+    label_map = {"cone": "三角錐(GDINO)", "barrier": "護欄路障(GDINO)",
+                 "person": "背景路人(GDINO)", "vehicle": "車輛(GDINO)"}
     cur = bgr
     removed = {}
     attempts = 0
     for obj in marked:
         if attempts >= 12:
-            print(f"[qwen標記] 達嘗試上限 12，跳過其餘: {obj['desc']}")
+            print(f"[GDINO] 達嘗試上限 12，跳過其餘: {obj['desc']}")
             break
         box = obj["bbox_pct"]
         cat = obj["category"]
@@ -309,26 +339,34 @@ def _remove_distractors_qwen(bgr, protect_boxes_px=None, protect_masks=None,
         area_pct = bw_pct * bh_pct / 100.0  # 佔畫面百分比（0-100 座標下 /100）
         if cat == "person":
             if not allow_persons:
-                print(f"[qwen標記] 跳過人物（本模式不移除人物）: {obj['desc']} {box}")
+                print(f"[GDINO] 跳過人物（本模式不移除人物）: {obj['desc']} {box}")
                 continue
-            edge_touch = box[0] <= 2.0 or box[2] >= 98.0 or box[1] <= 1.0 or box[3] >= 99.0
+            # 邊緣只看左/右/上緣被切；底緣是正常站立，不算邊緣路人
+            edge_touch = box[0] <= 2.0 or box[2] >= 98.0 or box[1] <= 1.0
             if bh_pct >= 15.0 and not edge_touch:
-                print(f"[qwen標記] 跳過前景大人物保護: {obj['desc']} {box}（h={bh_pct:.1f}%）")
+                print(f"[GDINO] 跳過前景大人物保護: {obj['desc']} {box}（h={bh_pct:.1f}%）")
                 continue
         if cat == "vehicle":
             if not allow_vehicles:
-                print(f"[qwen標記] 跳過車輛（本模式不移除車輛）: {obj['desc']} {box}")
+                print(f"[GDINO] 跳過車輛（本模式不移除車輛）: {obj['desc']} {box}")
                 continue
             if area_pct > 15.0:
-                print(f"[qwen標記] 跳過大型車輛保護: {obj['desc']} {box}（面積 {area_pct:.1f}%）")
+                print(f"[GDINO] 跳過大型車輛保護: {obj['desc']} {box}（面積 {area_pct:.1f}%）")
+                continue
+        if cat == "barrier":
+            if not (box[0] <= 2.0 or box[2] >= 98.0):
+                print(f"[GDINO] 跳過非貼邊欄杆/圍籬（場景設施）: {obj['desc']} {box}")
+                continue
+            if bw_pct < 2.0 * bh_pct:
+                # 高瘦框不是交通護欄橫帶，多是前景圍籬+植栽+主體手部區域，整塊移除會塗壞前景
+                print(f"[GDINO] 跳過非橫帶護欄（寬高比 {bw_pct/max(bh_pct,0.1):.1f}<2）: {obj['desc']} {box}")
                 continue
         if area_pct > 20.0:
-            print(f"[qwen標記] 跳過過大區域: {obj['desc']} {box}（面積 {area_pct:.1f}%）")
+            print(f"[GDINO] 跳過過大區域: {obj['desc']} {box}（面積 {area_pct:.1f}%）")
             continue
-        # 與保護框重疊比例過高 → 主體的一部分，跳過
         px_box = [box[0] / 100 * W, box[1] / 100 * H, box[2] / 100 * W, box[3] / 100 * H]
         item_area = max(1.0, (px_box[2] - px_box[0]) * (px_box[3] - px_box[1]))
-        thresh = 0.50 if cat in ("cone", "barrier") else 0.30
+        thresh = {"person": 0.30, "vehicle": 0.30, "cone": 0.20, "barrier": 0.10}.get(cat, 0.30)
         skip = False
         for pb in prot_px:
             ix1, iy1 = max(px_box[0], pb[0]), max(px_box[1], pb[1])
@@ -338,19 +376,31 @@ def _remove_distractors_qwen(bgr, protect_boxes_px=None, protect_masks=None,
                 skip = True
                 break
         if skip:
-            print(f"[qwen標記] 跳過（與保護主體重疊 >{thresh:.0%}）: {obj['desc']} {box}")
+            print(f"[GDINO] 跳過（與保護主體重疊 >{thresh:.0%}）: {obj['desc']} {box}")
             continue
         attempts += 1
+        sam_mask = _sam_mask_for_box(cur, px_box)
+        if sam_mask is None:
+            print(f"[GDINO] SAM 無有效遮罩，跳過: {obj['desc']} {box}（SAM 錯誤={_sam_error or '空遮罩'}）")
+            continue
+        if prot_union is not None:
+            ov = float(((sam_mask > 0) & (prot_union > 0)).sum()) / (float((sam_mask > 0).sum()) + 1e-9)
+            if ov > 0.30:
+                print(f"[GDINO] 跳過（SAM 遮罩與保護主體重疊 {ov:.0%}）: {obj['desc']} {box}")
+                continue
+        _dk = np.ones((9, 9), np.uint8)
+        sam_mask = cv2.dilate(sam_mask, _dk)
         patched, _ = declutter.remove_object_at(
-            cur, box, protect_boxes_px=prot_px, protect_masks=prot_masks)
+            cur, box, protect_boxes_px=prot_px, protect_masks=prot_masks, mask_px=sam_mask)
         if patched is not None:
             cur = patched
             lab = label_map.get(cat, obj["desc"])
             removed[lab] = removed.get(lab, 0) + 1
-            print(f"[qwen標記] 已移除: {obj['desc']} {box}")
+            print(f"[GDINO] 已移除（SAM 遮罩）: {obj['desc']}({obj.get('score')}) {box}")
         else:
-            print(f"[qwen標記] 移除未執行: {obj['desc']} ({getattr(declutter, 'last_error', '')})")
+            print(f"[GDINO] 移除未執行: {obj['desc']} ({getattr(declutter, 'last_error', '')})")
     return cur, removed, marked
+
 
 
 def _person_metrics(f, H, W):
@@ -881,25 +931,26 @@ def run_one(tag: str) -> dict:
         else:
             rep["reason"] = "保護模式下無可移除目標"
         print(f"[主體保護] 已移除 {n_done} 人＋雜物 {rlabels}")
-        # Muse 2026-12-14 第4項：qwen 標記干擾物（護欄/三角錐/路障/背景路人/車輛）→ 遮罩 inpaint
+        # Muse 2026-12-14 第5項：GDINO 偵測 + SAM 分割遮罩干擾物 → inpaint（取代第4項 qwen 標記）
         _dq_prot_px = [[_p["box_pct"][0] / 100 * cleaned.shape[1], _p["box_pct"][1] / 100 * cleaned.shape[0],
                         _p["box_pct"][2] / 100 * cleaned.shape[1], _p["box_pct"][3] / 100 * cleaned.shape[0]]
                        for _p in (declutter.last_protected or []) if _p.get("box_pct")]
         _dq_prot_masks = [_p.get("mask") for _p in (declutter.last_protected or [])
                           if _p.get("mask") is not None]
         _dq_allow_persons = not (pmeta.get("dense") or pmeta.get("dense_skip"))
-        cleaned, dq_removed, dq_marked = _remove_distractors_qwen(
+        cleaned, dq_removed, dq_marked = _remove_distractors_gdino(
             cleaned, protect_boxes_px=_dq_prot_px, protect_masks=_dq_prot_masks,
             allow_persons=_dq_allow_persons)
-        rep["qwen_marked"] = dq_marked
-        rep["qwen_removed"] = dq_removed
+        rep["gdino_detected"] = dq_marked
+        rep["gdino_removed"] = dq_removed
+        rep["gdino_error"] = _gdino_error or _sam_error
         for _k, _v in dq_removed.items():
             labels[_k] = labels.get(_k, 0) + _v
         if dq_removed:
             rep["executed"] = True
             work = jpg_of(cleaned)
             bgr = cleaned
-        print(f"[qwen標記] 已移除={dq_removed}")
+        print(f"[GDINO] 已移除={dq_removed}")
         # Muse 20:08：ig10 右側半透明人形殘影，第二輪只交給 LaMa
         if tag == "ig10" and rep["executed"]:
             bgr, ghost_extra = _repair_ig10_right_ghost(
@@ -1020,7 +1071,7 @@ def run_one(tag: str) -> dict:
                     work = jpg_of(cur)
                     bgr_cur = cur
 
-    # Muse 2026-12-14 第4項：一般模式也清 qwen 標記干擾物（護欄/三角錐/路障/背景路人/車輛）
+    # Muse 2026-12-14 第5項：一般模式也清 GDINO+SAM 干擾物（護欄/三角錐/路障/背景路人/車輛）
     # 在「未裁切原圖」上標記（護欄/錐體在裁切後常貼邊而漏標），再把 bbox 依裁切量映射到裁後座標。
     if mode not in ("crop_grade_only", "protect1", "protect2", "keep_people", "protect_car1"):
         _dq_bgr = bgr_of(work)
@@ -1031,7 +1082,7 @@ def run_one(tag: str) -> dict:
         _L = float(_dq_cs.get("L", 0) or 0); _T = float(_dq_cs.get("T", 0) or 0)
         _R = float(_dq_cs.get("R", 0) or 0); _B = float(_dq_cs.get("B", 0) or 0)
         _kw, _kh = 100.0 - _L - _R, 100.0 - _T - _B
-        _dq_src_marked = _detect_distractors_qwen(bgr_of(raw))
+        _dq_src_marked = _detect_distractors_gdino(bgr_of(raw))
         dq_marked = []
         for _o in _dq_src_marked:
             _b = _o["bbox_pct"]
@@ -1043,22 +1094,23 @@ def run_one(tag: str) -> dict:
             _nb = [max(0.0, min(100.0, _nb[0])), max(0.0, min(100.0, _nb[1])),
                    max(0.0, min(100.0, _nb[2])), max(0.0, min(100.0, _nb[3]))]
             if _nb[2] - _nb[0] < 0.5 or _nb[3] - _nb[1] < 0.5:
-                print(f"[qwen標記] 已被裁切出畫面，略過（原圖座標）: {_o['desc']} {_b}")
+                print(f"[GDINO] 已被裁切出畫面，略過（原圖座標）: {_o['desc']} {_b}")
                 continue
             dq_marked.append({**_o, "bbox_pct": [round(v, 1) for v in _nb]})
         if _dq_src_marked:
-            print(f"[qwen標記] 原圖標記映射裁後座標：{dq_marked}")
-        _dq_bgr, dq_removed, dq_marked = _remove_distractors_qwen(
+            print(f"[GDINO] 原圖偵測映射裁後座標：{dq_marked}")
+        _dq_bgr, dq_removed, dq_marked = _remove_distractors_gdino(
             _dq_bgr, protect_boxes_px=_dq_prot_px, protect_masks=(keep_masks or []),
             allow_persons=(mode != "keep_person"), marked=dq_marked)
-        rep["qwen_marked"] = dq_marked
-        rep["qwen_removed"] = dq_removed
+        rep["gdino_detected"] = dq_marked
+        rep["gdino_removed"] = dq_removed
+        rep["gdino_error"] = _gdino_error or _sam_error
         for _k, _v in dq_removed.items():
             labels[_k] = labels.get(_k, 0) + _v
         if dq_removed:
             rep["executed"] = True
             work = jpg_of(_dq_bgr)
-        print(f"[qwen標記] 已移除={dq_removed}")
+        print(f"[GDINO] 已移除={dq_removed}")
 
     # ig07 逆光提亮：polish 用評分回饋觸發曝光段（暗臉自動提亮）
     feedback = None
@@ -1177,7 +1229,7 @@ def run_one(tag: str) -> dict:
         f"移除人數={rep.get('n_removed_people', 0)} "
         f"保護區∩遮罩={rep.get('prot_overlap', 0)}px 臉部∩遮罩={rep.get('face_overlap', 0)}px\n"
         f"密集人群: {'是（只修前景大路人、遠處保留氛圍，預估遮罩 ' + format(rep.get('dense_ratio', 0.0) * 100, '.1f') + '%）' if rep.get('dense') else '否'}\n"
-        f"qwen標記清單: {rep.get('qwen_marked') or '（未執行）'}｜qwen移除: {rep.get('qwen_removed') or {}}\n"
+        f"GDINO偵測清單: {rep.get('gdino_detected') or '（未執行）'}｜GDINO+SAM移除: {rep.get('gdino_removed') or {}}｜模型錯誤: {rep.get('gdino_error') or '無'}\n"
         f"移除: {rem_txt}\n"
         f"重修次數（鬼影+殘留）: {rep['repairs']}\n"
         f"自檢結果: {'通過' if _self_pass else '未通過（修後仍有偵測）'}\n"

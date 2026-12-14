@@ -249,3 +249,44 @@ YOLO 無路障類別：改由 qwen2.5vl 直接標記干擾物 bbox 清單（護�
 
 - qwen 標記為機率式：同一張圖不同輪可能多/少標 1~2 個物件；已做空清單重試、座標去重與保護過濾，但不保證每輪清單完全一致。
 - 護欄是整段橫帶，移除遮罩必然較大（ig17 單塊約 20%）；人物/車輛仍受 >20% 單框與保護重疊上限擋下。
+
+
+---
+
+# Grounding DINO + SAM 取代 qwen 標記（2026-12-14 23:01 Muse 改善第 5 項）
+
+qwen 標記機率性不穩（同圖每輪清單不同）→ 改用 Grounding DINO 文字提示偵測
+（`barrier, traffic cone, passerby, car, motorcycle` 等）+ SAM 分割產生遮罩。
+前景大人物保護規則不變。只驗 `ig11` + `ig17`。模型下載/載入失敗只回報錯誤，不退回 qwen 標記。
+
+## 1) 程式修改
+
+| 檔案 | 位置 | 修改 |
+|---|---|---|
+| `ig_batch.py` | L136 起 | 刪除第 4 項 qwen 標記段（`_qwen_parse_items/_detect_distractors_qwen/_remove_distractors_qwen`），改為 GDINO+SAM 段；`_qwen_verdict`（YOLO 人物分類用）保留，不屬標記通道 |
+| `ig_batch.py` | L154 起 | `_distractor_category()`：GDINO 標籤 → cone/barrier/person/vehicle，空標籤與非指定類別忽略 |
+| `ig_batch.py` | L169 起 | `_get_gdino()`：lazy 載入 `IDEA-Research/grounding-dino-tiny`（HF cache，失敗只記 `_gdino_error`） |
+| `ig_batch.py` | L200 起 | `_detect_distractors_gdino()`：提示 `barrier . traffic cone . guardrail . roadblock . passerby . person . car . motorcycle .`、閾值 0.30、IoU>0.6 NMS 去重（如 person/passerby 同框、barrier/guardrail 同框只留最高分） |
+| `ig_batch.py` | L248 起 | `_get_sam()`：lazy 載入 ultralytics SAM 權重 `sam2.1_b.pt`（專案根目錄，154MB） |
+| `ig_batch.py` | L267 起 | `_sam_mask_for_box()`：SAM box-prompt 分割，遮罩裁回偵測框（外擴 ~1%）；SAM 無遮罩回傳 None |
+| `ig_batch.py` | L296 起 | `_remove_distractors_gdino()`：保護過濾（含人物底緣不算邊緣、護欄須貼邊＋寬≥2×高橫帶＋與保護框重疊≤10%、SAM 遮罩與保護主體重疊>30% 跳過）→ `remove_object_at(mask_px=SAM遮罩）` |
+| `ig_batch.py` | L1232 | `line_igXX_report.txt` 新增 GDINO 偵測清單（含分數）/GDINO+SAM 移除/模型錯誤 |
+
+模型來源（本次實測下載成功）：Grounding DINO tiny 自 Hugging Face（~700MB，存 `%USERPROFILE%\.cache\huggingface`，Windows 無 symlink 降級存檔）；SAM2.1-base 自 ultralytics GitHub assets（154.4MB，`sam2.1_b.pt`）。
+
+## 2) 只驗 ig11 + ig17（2026-12-14 晚）
+
+| 圖 | GDINO 偵測清單 | GDINO+SAM 移除 | 總遮罩% | 保護區∩遮罩 | 臉部∩遮罩 |
+|---|---|---|---|---|---|
+| ig17（裁切 L24.3/B16.5，818x902） | 4：traffic cone ×3（0.777/0.769/0.693）、barrier guardrail ×1（0.483）；左側錐裁出畫面 | 三角錐×2、護欄×1 | **15.1%** | 0 px | 0 px |
+| ig11（不裁，1080x1440） | 7：person ×5（主體 0.631 等）、barrier ×1（0.371）、guardrail ×1（0.335）——全數依保護規則跳過（前景大人物/保護重疊/非橫帶欄杆/SAM遮罩重疊51%） | 0（YOLO 通道移除邊緣路人 ×1） | **0.63%** | 0 px | 0 px |
+
+- 確定性證據：ig17 四個分數與框在三輪執行完全一致（0.777/0.769/0.693/0.483），qwen 版同圖每輪清單不同。
+- 首跑發現 ig11 左下高瘦欄杆框（寬高比 1.5）未被原門檻擋下、SAM 遮罩把前景塗出黑塊；已加「護欄須橫帶（寬≥2×高）且與保護框重疊≤10%」後重跑，左下圍籬完整、主體無損（目視確認）。
+- 成品：`out/line_ig17_fixed.jpg`、`out/line_ig11_fixed.jpg`；log：`%TEMP%\opencode\ig17_item5b.log`、`ig11_item5b.log`
+
+## 3) 已知限制
+
+- Grounding DINO tiny 對小錐體/遠處路人靈敏度有限；提示詞加 `person` 是因 `passerby` 在 ig11 只標得到主體（邊緣路人靠 person 提示＋保護過濾裁決）。
+- SAM box-prompt 對「整段橫帶護欄」只分割帶內主要結構（ig17 遮罩 ~8% 單圖測試），未分割到的殘段靠後續 residue/YOLO 通道補，不保證單輪清淨。
+- 高瘦前景圍籬/欄杆列為場景設施不清除（與既有 RES_NO 一致）；若 Muse 要清這類物件需另定規則。

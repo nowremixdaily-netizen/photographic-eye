@@ -2,12 +2,31 @@
 """AI 師傅的回覆通道：推播訊息給用戶的 LINE。
 
 用法：python notify.py 訊息內容（可多段）
+     或：python notify.py --file msg.txt
      或：echo 訊息 | python notify.py
 """
 import sys
 
-sys.stdout.reconfigure(encoding="utf-8")
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+sys.stdin.reconfigure(encoding="utf-8", errors="replace")
 import requests
+
+
+def _read_stdin_text() -> str:
+    data = sys.stdin.buffer.read()
+    if not data:
+        return ""
+    # PowerShell 5.1 管道可能送出 UTF-16LE(BOM) 或系統碼頁(cp950)；優先嘗試 UTF-8
+    if data.startswith(b"\xff\xfe") or data.startswith(b"\xfe\xff"):
+        return data.decode("utf-16").strip()
+    for enc in ("utf-8-sig", "utf-8"):
+        try:
+            return data.decode(enc).strip()
+        except UnicodeDecodeError:
+            continue
+    # fallback：Windows 中文環境常見 cp950
+    return data.decode("cp950", errors="replace").strip()
+
 
 with open(".env", encoding="utf-8") as f:
     env = {}
@@ -23,10 +42,12 @@ except FileNotFoundError:
     print("找不到 out/last_user.txt（用戶還沒傳過訊息）")
     sys.exit(1)
 
-if len(sys.argv) > 1:
+if len(sys.argv) > 2 and sys.argv[1] == "--file":
+    text = open(sys.argv[2], encoding="utf-8").read().strip()
+elif len(sys.argv) > 1:
     text = " ".join(sys.argv[1:])
 else:
-    text = sys.stdin.read().strip()
+    text = _read_stdin_text()
 
 if not text:
     print("沒有訊息內容")

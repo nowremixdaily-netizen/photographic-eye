@@ -16,6 +16,7 @@ import sys
 import time
 import base64
 import json
+import re
 import urllib.request
 
 sys.stdout.reconfigure(encoding="utf-8")
@@ -132,6 +133,226 @@ def _cover_frac(a, b):
     return inter / (aa + 1e-9)
 
 
+# --- Muse 2026-12-14 第4項：qwen 直接標記干擾物（YOLO 無路障/護欄/三角錐類別）---
+# 流程：照片 → qwen2.5vl 輸出干擾物 bbox 清單（三角錐/護欄/路障/背景路人/車輛）
+#       → 座標正規化 → 保護區過濾 → declutter.remove_object_at 轉遮罩並 inpaint。
+# 前景大人物保護規則不變：人物類須為背景小人物（h<15%）或邊緣被切路人，且不得與保護區重疊；
+# remove_object_at 內建保護遮罩扣除（外擴 40px）與臉部零容忍，遮罩不得侵入保護區。
+
+
+def _qwen_parse_items(raw):
+    """容忍 qwen 回覆：{"items":[...]}、純陣列 [...][...]、程式碼圍欄、尾端截斷的單項 JSON。"""
+    if not raw:
+        return []
+    text = raw.strip()
+    candidates = []
+    mobj = re.search(r"\{[\s\S]*\}", text)
+    marr = re.search(r"\[[\s\S]*\]", text)
+    if mobj:
+        candidates.append(mobj.group(0))
+    if marr:
+        candidates.append(marr.group(0))
+    for cand in candidates:
+        try:
+            parsed = json.loads(cand)
+        except Exception:
+            continue
+        if isinstance(parsed, list):
+            return [it for it in parsed if isinstance(it, dict)]
+        if isinstance(parsed, dict):
+            items = parsed.get("items") or []
+            if isinstance(items, list):
+                return [it for it in items if isinstance(it, dict)]
+    # 整體解析失敗（例如最後一項被截斷）→ 逐個撈 {...} 小物件
+    out = []
+    for m in re.finditer(r"\{[^{}]*\}", text):
+        try:
+            it = json.loads(m.group(0))
+        except Exception:
+            continue
+        if isinstance(it, dict) and any(k in it for k in ("bbox", "bbox_2d", "box", "bbox_pct")):
+            out.append(it)
+    return out
+
+
+def _distractor_category(desc, category=""):
+    t = f"{category} {desc}".lower()
+    if any(k in t for k in ("passerby", "pedestrian", "background person", "edge person",
+                            "person", "路人", "背景人物", "行人")):
+        return "person"
+    if any(k in t for k in ("vehicle", "car", "truck", "bus", "motorcycle", "bicycle",
+                            "車輛", "汽車", "機車")):
+        return "vehicle"
+    if any(k in t for k in ("cone", "三角錐", "交通錐", "安全錐")):
+        return "cone"
+    if any(k in t for k in ("guardrail", "barrier", "barricade", "roadblock", "fence",
+                            "railing", "護欄", "路障", "圍欄", "柵欄", "欄杆", "拒馬", "水馬")):
+        return "barrier"
+    return ""
+
+
+def _detect_distractors_qwen(bgr, _attempt=0):
+    """Muse 2026-12-14 第4項：qwen2.5vl 直接標記干擾物，回傳 [{desc, category, bbox_pct}]。
+
+    座標說明：實測 qwen 回傳的是「送出圖」的像素座標（bbox_2d），少數情況回 0-100 百分比；
+    大於 100 者一律依送出圖寬高換算成百分比，小於等於 100 者視為百分比。
+    """
+    H, W = bgr.shape[:2]
+    small = bgr
+    sw, sh = W, H
+    max_side = 1280
+    if max(H, W) > max_side:
+        scale = max_side / max(H, W)
+        sw, sh = int(W * scale), int(H * scale)
+        small = cv2.resize(bgr, (sw, sh), interpolation=cv2.INTER_AREA)
+    ok, buf = cv2.imencode(".jpg", small)
+    if not ok:
+        return []
+    b64 = base64.b64encode(buf.tobytes()).decode()
+    prompt = (
+        "Mark every distracting object in this photo that should be removed: traffic cones, guardrails, "
+        "barriers, roadblocks, barricades, fences/railings, any background passerby person (small, distant, "
+        "or cut off at the left/right edge - NOT the large main subject in the foreground), and background "
+        "vehicles (not a vehicle that is the main subject). "
+        "For each object output bbox_2d in pixel coordinates of the image as [x_min,y_min,x_max,y_max]. "
+        "Return ONLY JSON: {\"items\":[{\"desc\":\"...\",\"bbox_2d\":[x_min,y_min,x_max,y_max]}]}. "
+        "List each cone/person/vehicle separately. Do NOT list the large foreground main person. "
+        "If none, return {\"items\":[]}. Do not include buildings, trees, signs, sky."
+    )
+    try:
+        body = json.dumps({
+            "model": "qwen2.5vl:7b", "prompt": prompt, "images": [b64],
+            "stream": False, "options": {"temperature": 0.1, "num_predict": 500},
+        }).encode()
+        req = urllib.request.Request(
+            "http://127.0.0.1:11434/api/generate", data=body,
+            headers={"Content-Type": "application/json"})
+        raw = json.loads(urllib.request.urlopen(req, timeout=600).read().decode()).get("response", "")
+    except Exception as e:
+        print(f"[qwen標記] 偵測失敗（{e}）")
+        return []
+    items = _qwen_parse_items(raw)
+    out = []
+    seen = set()
+    for it in items:
+        desc = str(it.get("desc", "") or "")
+        cat_raw = str(it.get("category", "") or "")
+        category = _distractor_category(desc, cat_raw)
+        if not category:
+            continue  # 非指定類別（建築/樹/招牌等）一律忽略
+        bbox = None
+        for key in ("bbox_2d", "bbox", "box", "bbox_pct"):
+            if isinstance(it.get(key), (list, tuple)) and len(it[key]) >= 4:
+                bbox = it[key]
+                break
+        if bbox is None:
+            continue
+        try:
+            x1, y1, x2, y2 = [float(v) for v in bbox[:4]]
+        except Exception:
+            continue
+        if max(x1, y1, x2, y2) > 100.0:
+            # 像素座標（相對於送出圖）→ 百分比
+            x1, y1, x2, y2 = x1 / sw * 100.0, y1 / sh * 100.0, x2 / sw * 100.0, y2 / sh * 100.0
+        x1, y1 = max(0.0, min(100.0, x1)), max(0.0, min(100.0, y1))
+        x2, y2 = max(0.0, min(100.0, x2)), max(0.0, min(100.0, y2))
+        if x2 < x1:
+            x1, x2 = x2, x1
+        if y2 < y1:
+            y1, y2 = y2, y1
+        if x2 - x1 < 0.5 or y2 - y1 < 0.5:
+            continue
+        key = tuple(round(v) for v in (x1, y1, x2, y2))
+        if key in seen:
+            continue  # qwen 常重複標同一個物件（同座標不同說法）→ 只留一筆
+        seen.add(key)
+        out.append({"desc": desc[:40] or category, "category": category,
+                    "bbox_pct": [round(x1, 1), round(y1, 1), round(x2, 1), round(y2, 1)]})
+    print(f"[qwen標記] 共 {len(out)} 個：" +
+          ("；".join(f"{o['category']}:{o['desc']}{o['bbox_pct']}" for o in out) or "（無）"))
+    if not out and _attempt == 0:
+        # qwen 偶爾回空清單 → 重試一次（只在完全沒標到時，不增加一般情況延遲）
+        print("[qwen標記] 首輪無標記，重試一次")
+        return _detect_distractors_qwen(bgr, _attempt=1)
+    return out
+
+
+def _remove_distractors_qwen(bgr, protect_boxes_px=None, protect_masks=None,
+                             allow_persons=True, allow_vehicles=True, marked=None):
+    """把 qwen 標記清單逐個轉遮罩並 inpaint；回傳 (bgr, removed_dict, marked_list)。
+
+    保護規則（第4項：前景大人物保護、遮罩不得侵入保護區）：
+    - 與任一保護框重疊佔本體 >30%（人物/車輛）或 >50%（錐體/路障）直接跳過；
+    - 人物類只移除背景小人物（h<15%）或邊緣被切路人，前景大人物一律不碰（allow_persons 關閉時全跳）；
+    - 車輛類面積 >15% 跳過（可能是主體）；單框面積 >20% 一律跳過（remove_object_at 的主體風險上限）；
+    - 最終仍交給 remove_object_at 的分割遮罩扣除（外擴 40px）＋臉部零容忍把關。
+    """
+    H, W = bgr.shape[:2]
+    if marked is None:
+        marked = _detect_distractors_qwen(bgr)
+    if not marked:
+        return bgr, {}, marked
+    prot_px = list(protect_boxes_px or [])
+    prot_masks = list(protect_masks or [])
+    label_map = {"cone": "三角錐(qwen)", "barrier": "護欄路障(qwen)",
+                 "person": "背景路人(qwen)", "vehicle": "車輛(qwen)"}
+    cur = bgr
+    removed = {}
+    attempts = 0
+    for obj in marked:
+        if attempts >= 12:
+            print(f"[qwen標記] 達嘗試上限 12，跳過其餘: {obj['desc']}")
+            break
+        box = obj["bbox_pct"]
+        cat = obj["category"]
+        bw_pct, bh_pct = box[2] - box[0], box[3] - box[1]
+        area_pct = bw_pct * bh_pct / 100.0  # 佔畫面百分比（0-100 座標下 /100）
+        if cat == "person":
+            if not allow_persons:
+                print(f"[qwen標記] 跳過人物（本模式不移除人物）: {obj['desc']} {box}")
+                continue
+            edge_touch = box[0] <= 2.0 or box[2] >= 98.0 or box[1] <= 1.0 or box[3] >= 99.0
+            if bh_pct >= 15.0 and not edge_touch:
+                print(f"[qwen標記] 跳過前景大人物保護: {obj['desc']} {box}（h={bh_pct:.1f}%）")
+                continue
+        if cat == "vehicle":
+            if not allow_vehicles:
+                print(f"[qwen標記] 跳過車輛（本模式不移除車輛）: {obj['desc']} {box}")
+                continue
+            if area_pct > 15.0:
+                print(f"[qwen標記] 跳過大型車輛保護: {obj['desc']} {box}（面積 {area_pct:.1f}%）")
+                continue
+        if area_pct > 20.0:
+            print(f"[qwen標記] 跳過過大區域: {obj['desc']} {box}（面積 {area_pct:.1f}%）")
+            continue
+        # 與保護框重疊比例過高 → 主體的一部分，跳過
+        px_box = [box[0] / 100 * W, box[1] / 100 * H, box[2] / 100 * W, box[3] / 100 * H]
+        item_area = max(1.0, (px_box[2] - px_box[0]) * (px_box[3] - px_box[1]))
+        thresh = 0.50 if cat in ("cone", "barrier") else 0.30
+        skip = False
+        for pb in prot_px:
+            ix1, iy1 = max(px_box[0], pb[0]), max(px_box[1], pb[1])
+            ix2, iy2 = min(px_box[2], pb[2]), min(px_box[3], pb[3])
+            inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+            if inter / item_area > thresh:
+                skip = True
+                break
+        if skip:
+            print(f"[qwen標記] 跳過（與保護主體重疊 >{thresh:.0%}）: {obj['desc']} {box}")
+            continue
+        attempts += 1
+        patched, _ = declutter.remove_object_at(
+            cur, box, protect_boxes_px=prot_px, protect_masks=prot_masks)
+        if patched is not None:
+            cur = patched
+            lab = label_map.get(cat, obj["desc"])
+            removed[lab] = removed.get(lab, 0) + 1
+            print(f"[qwen標記] 已移除: {obj['desc']} {box}")
+        else:
+            print(f"[qwen標記] 移除未執行: {obj['desc']} ({getattr(declutter, 'last_error', '')})")
+    return cur, removed, marked
+
+
 def _person_metrics(f, H, W):
     """回傳 (高度比, 面積比, 中心x, 中心y, 是否邊緣路人)。"""
     x1, y1, x2, y2 = [float(v) for v in f["box"]]
@@ -164,6 +385,11 @@ def _split_fragments(protected, removable, H, W):
     keep = []
     moved = 0
     for f in removable:
+        _h_r, _a_r, _cx, _cy, _edge = _person_metrics(f, H, W)
+        if _edge:
+            # 邊緣路人明確移除（第3項）：不因與主體輪廓重疊而救回為主體碎片
+            keep.append(f)
+            continue
         m = f.get("mask")
         if m is not None:
             mm = (np.asarray(m) > 0)
@@ -280,7 +506,7 @@ def _collect_protected_people(bgr, keep_all: bool = False):
         protected, removable = [], []
         for f in uniq:
             h_r, a_r, cx, cy, edge = metrics[tuple(int(v) for v in f["box"])]
-            big = (h_r > 0.25) or ((a_r > 0.03) and not edge)
+            big = ((h_r > 0.25) or (a_r > 0.03)) and not edge  # 前景大人物才自動保護；邊緣大框多是路人被切邊
             central = (0.25 <= cx <= 0.75) and (0.15 <= cy <= 0.90)
             cover = max([_cover_frac(f["box"], b) for b in big_boxes] or [0.0])
             if big or cover > 0.50:
@@ -655,6 +881,25 @@ def run_one(tag: str) -> dict:
         else:
             rep["reason"] = "保護模式下無可移除目標"
         print(f"[主體保護] 已移除 {n_done} 人＋雜物 {rlabels}")
+        # Muse 2026-12-14 第4項：qwen 標記干擾物（護欄/三角錐/路障/背景路人/車輛）→ 遮罩 inpaint
+        _dq_prot_px = [[_p["box_pct"][0] / 100 * cleaned.shape[1], _p["box_pct"][1] / 100 * cleaned.shape[0],
+                        _p["box_pct"][2] / 100 * cleaned.shape[1], _p["box_pct"][3] / 100 * cleaned.shape[0]]
+                       for _p in (declutter.last_protected or []) if _p.get("box_pct")]
+        _dq_prot_masks = [_p.get("mask") for _p in (declutter.last_protected or [])
+                          if _p.get("mask") is not None]
+        _dq_allow_persons = not (pmeta.get("dense") or pmeta.get("dense_skip"))
+        cleaned, dq_removed, dq_marked = _remove_distractors_qwen(
+            cleaned, protect_boxes_px=_dq_prot_px, protect_masks=_dq_prot_masks,
+            allow_persons=_dq_allow_persons)
+        rep["qwen_marked"] = dq_marked
+        rep["qwen_removed"] = dq_removed
+        for _k, _v in dq_removed.items():
+            labels[_k] = labels.get(_k, 0) + _v
+        if dq_removed:
+            rep["executed"] = True
+            work = jpg_of(cleaned)
+            bgr = cleaned
+        print(f"[qwen標記] 已移除={dq_removed}")
         # Muse 20:08：ig10 右側半透明人形殘影，第二輪只交給 LaMa
         if tag == "ig10" and rep["executed"]:
             bgr, ghost_extra = _repair_ig10_right_ghost(
@@ -775,6 +1020,46 @@ def run_one(tag: str) -> dict:
                     work = jpg_of(cur)
                     bgr_cur = cur
 
+    # Muse 2026-12-14 第4項：一般模式也清 qwen 標記干擾物（護欄/三角錐/路障/背景路人/車輛）
+    # 在「未裁切原圖」上標記（護欄/錐體在裁切後常貼邊而漏標），再把 bbox 依裁切量映射到裁後座標。
+    if mode not in ("crop_grade_only", "protect1", "protect2", "keep_people", "protect_car1"):
+        _dq_bgr = bgr_of(work)
+        _dq_prot_px = [[_b[0] / 100 * _dq_bgr.shape[1], _b[1] / 100 * _dq_bgr.shape[0],
+                        _b[2] / 100 * _dq_bgr.shape[1], _b[3] / 100 * _dq_bgr.shape[0]]
+                       for _b in (keep_boxes_pct or [])]
+        _dq_cs = rep.get("crop_sides") or {}
+        _L = float(_dq_cs.get("L", 0) or 0); _T = float(_dq_cs.get("T", 0) or 0)
+        _R = float(_dq_cs.get("R", 0) or 0); _B = float(_dq_cs.get("B", 0) or 0)
+        _kw, _kh = 100.0 - _L - _R, 100.0 - _T - _B
+        _dq_src_marked = _detect_distractors_qwen(bgr_of(raw))
+        dq_marked = []
+        for _o in _dq_src_marked:
+            _b = _o["bbox_pct"]
+            if _kw > 0 and _kh > 0:
+                _nb = [(_b[0] - _L) / _kw * 100.0, (_b[1] - _T) / _kh * 100.0,
+                       (_b[2] - _L) / _kw * 100.0, (_b[3] - _T) / _kh * 100.0]
+            else:
+                _nb = list(_b)
+            _nb = [max(0.0, min(100.0, _nb[0])), max(0.0, min(100.0, _nb[1])),
+                   max(0.0, min(100.0, _nb[2])), max(0.0, min(100.0, _nb[3]))]
+            if _nb[2] - _nb[0] < 0.5 or _nb[3] - _nb[1] < 0.5:
+                print(f"[qwen標記] 已被裁切出畫面，略過（原圖座標）: {_o['desc']} {_b}")
+                continue
+            dq_marked.append({**_o, "bbox_pct": [round(v, 1) for v in _nb]})
+        if _dq_src_marked:
+            print(f"[qwen標記] 原圖標記映射裁後座標：{dq_marked}")
+        _dq_bgr, dq_removed, dq_marked = _remove_distractors_qwen(
+            _dq_bgr, protect_boxes_px=_dq_prot_px, protect_masks=(keep_masks or []),
+            allow_persons=(mode != "keep_person"), marked=dq_marked)
+        rep["qwen_marked"] = dq_marked
+        rep["qwen_removed"] = dq_removed
+        for _k, _v in dq_removed.items():
+            labels[_k] = labels.get(_k, 0) + _v
+        if dq_removed:
+            rep["executed"] = True
+            work = jpg_of(_dq_bgr)
+        print(f"[qwen標記] 已移除={dq_removed}")
+
     # ig07 逆光提亮：polish 用評分回饋觸發曝光段（暗臉自動提亮）
     feedback = None
     if mode == "keep_person":
@@ -892,6 +1177,7 @@ def run_one(tag: str) -> dict:
         f"移除人數={rep.get('n_removed_people', 0)} "
         f"保護區∩遮罩={rep.get('prot_overlap', 0)}px 臉部∩遮罩={rep.get('face_overlap', 0)}px\n"
         f"密集人群: {'是（只修前景大路人、遠處保留氛圍，預估遮罩 ' + format(rep.get('dense_ratio', 0.0) * 100, '.1f') + '%）' if rep.get('dense') else '否'}\n"
+        f"qwen標記清單: {rep.get('qwen_marked') or '（未執行）'}｜qwen移除: {rep.get('qwen_removed') or {}}\n"
         f"移除: {rem_txt}\n"
         f"重修次數（鬼影+殘留）: {rep['repairs']}\n"
         f"自檢結果: {'通過' if _self_pass else '未通過（修後仍有偵測）'}\n"

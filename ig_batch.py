@@ -14,6 +14,9 @@
 import io
 import sys
 import time
+import base64
+import json
+import urllib.request
 
 sys.stdout.reconfigure(encoding="utf-8")
 sys.path.insert(0, ".")
@@ -37,6 +40,16 @@ ITEMS = {
     "ig08": "美食純剪裁調色不新增物件",
     "ig09": "移除路邊停車與遠處行人,陰天提亮",
     "ig10": "保留前景主體,移除背景遊客,裁下方地面",
+    "ig11": "第二批：街景建築,移除路人與隨身雜物",
+    "ig12": "第二批：夜間街道,移除路人",
+    "ig13": "第二批：捷運站月台,移除路人",
+    "ig14": "第二批：家庭合照,保留人物只清雜物",
+    "ig15": "第二批：山景,移除雜物",
+    "ig16": "第二批：街頭攤販,保留人物只清雜物",
+    "ig17": "第二批：台北街景,移除交通雜物",
+    "ig18": "第二批：情侶合照,保留人物只清雜物",
+    "ig19": "第二批：台北101,移除機車",
+    "ig20": "第二批：台北101,移除路人與交通雜物",
 }
 RES_OK = ("人", "傘", "車", "行李", "背包", "推車", "垃圾桶", "錐", "摩托", "單車", "腳踏", "電線", "桿",
           "立牌", "架子", "金屬架", "輪胎", "輪子", "車牌")
@@ -47,7 +60,9 @@ HINT_CROP = {
 HINT_FORCE_CROP = {
     "ig03": {"bottom": 18.0, "left": 12.0},   # 下裁前景＋左裁切掉左側電線桿；煙火完整保留
 }
-NO_CROP = {"ig02"}  # 河岸遠景靠裁切會把人群裁出畫面外（假清除），改全畫面偵測清除
+NO_CROP = {"ig02", "ig12"}  # 河岸遠景靠裁切會把人群裁出畫面外（假清除），改全畫面偵測清除
+# ig12 夜街：qwen 判主體在畫面下方 57~89% 卻要裁掉上方 19.5%，屬不確定裁切；保守不裁，保留原構圖
+KEEP_LARGE_VEHICLES = {"ig13"}  # 捷運站：列車常被誤判成公車，保留大型車輛避免拆掉站體
 MODE = {
     "ig04": "lama",   # 市場走道：SDXL 連續幻覺（紅肉/人臉倒影）→ LaMa 紹理填補（不無中生有）
     "ig06": "protect2",
@@ -55,6 +70,14 @@ MODE = {
     "ig08": "crop_grade_only",
     "ig09": "protect_car1",
     "ig10": "protect1",
+    # 第二批（2026-12-13 20:13）：有明確單一主體 → protect1；團體/家庭/情侶 → keep_people
+    "ig11": "protect1",
+    "ig13": "keep_people",
+    "ig14": "keep_people",
+    "ig16": "keep_people",
+    "ig18": "keep_people",
+    "ig19": "protect1",
+    "ig20": "keep_people",
 }
 
 
@@ -100,48 +123,120 @@ def _inter_min_ratio(a, b):
     return inter / (min(aa, ab) + 1e-9)
 
 
-def _remove_persons_except_largest(bgr, keep_n, types_extra):
-    """保護最大 keep_n 人，其餘路人逐個 remove_object_at（小塊先）。
+_PASSERBY_CACHE: dict = {}
 
-    2026-12-13 19:11（Muse #2）：保護框改用「全圖偵測 + 放寬單框上限」選最大人物。
-    前景主體常佔 >20% 畫面，原本通用過濾器（max 20%）會把主體框濾掉，導致只保護到
-    主體的碎片框、遮罩反而蓋到主體的臉/身體。分片偵測只用來找「要移除的目標」，
-    任何與保護框交集 >50% 的碎片（同一人的頭/手/腳）一律跳過。
+
+def _qwen_is_passerby(bgr: np.ndarray, box) -> bool:
+    """Muse 2026-12-14：只有 qwen 明確回答 PASSERBY 才算路人；其餘（含沒把握/錯誤）一律保護。"""
+    key = tuple(int(v) for v in box)
+    if key in _PASSERBY_CACHE:
+        return _PASSERBY_CACHE[key]
+    H, W = bgr.shape[:2]
+    x1, y1, x2, y2 = key
+    pad = max(16, (x2 - x1) // 3)
+    xa, ya = max(0, x1 - pad), max(0, y1 - pad)
+    xb, yb = min(W, x2 + pad), min(H, y2 + pad)
+    crop = bgr[ya:yb, xa:xb]
+    ans_ok = False
+    try:
+        ok, buf = cv2.imencode(".jpg", crop)
+        if ok:
+            b64 = base64.b64encode(buf.tobytes()).decode()
+            prompt = ("Is this person an anonymous PASSING STRANGER in the background, "
+                      "or a SUBJECT of the photo (friend/family/main person)? "
+                      "Answer exactly one word: PASSERBY or SUBJECT. If unsure, answer SUBJECT.")
+            body = json.dumps({
+                "model": "qwen2.5vl:7b", "prompt": prompt, "images": [b64],
+                "stream": False, "options": {"temperature": 0.1, "num_predict": 40},
+            }).encode()
+            req = urllib.request.Request(
+                "http://127.0.0.1:11434/api/generate", data=body,
+                headers={"Content-Type": "application/json"})
+            ans = json.loads(urllib.request.urlopen(req, timeout=600).read().decode()) \
+                .get("response", "")
+            up = ans.upper()
+            ans_ok = ("PASSERBY" in up) and ("SUBJECT" not in up) \
+                and ("不確定" not in ans) and ("UNSURE" not in up) and ("UNKNOWN" not in up)
+    except Exception as e:
+        print(f"[主體保護] qwen 判定失敗（{e}）→ 一律保護")
+    _PASSERBY_CACHE[key] = ans_ok
+    return ans_ok
+
+
+def _collect_protected_people(bgr, keep_all: bool = False):
+    """Muse 2026-12-14 09:00 第 1 項：主體保護。
+
+    - bbox 高 > 25% 畫面 或 面積 > 3% 畫面 → 預設保護（前景大人物）
+    - 位於畫面中央主體區（x 25~75%、y 15~90%）→ 保護
+    - 其餘只有 qwen「明確」判定 PASSERBY 才可移除；沒把握一律保護
+    - keep_all=True（團體/家庭/情侶）：所有人一律保護
+    回傳 (protected, removable, n_detected)；並設定 declutter.face_boxes / protect_boxes_px。
+    """
+    H, W = bgr.shape[:2]
+    persons = declutter.find_clutter(bgr, ["person"])
+    persons = declutter._filter_removable(
+        persons, bgr.shape, max_ratio=0.75,
+        min_area=declutter.AGGR_MIN_AREA, min_dim=declutter.AGGR_MIN_DIM)
+    persons.sort(key=lambda f: -((f["box"][2]-f["box"][0]) * (f["box"][3]-f["box"][1])))
+    uniq = []
+    for f in persons:
+        if all(_inter_min_ratio(f["box"], u["box"]) <= 0.75 for u in uniq):
+            uniq.append(f)
+    protected, removable = [], []
+    for f in uniq:
+        x1, y1, x2, y2 = [float(v) for v in f["box"]]
+        h_ratio = (y2 - y1) / H
+        a_ratio = ((x2 - x1) * (y2 - y1)) / float(H * W)
+        cx, cy = (x1 + x2) / 2 / W, (y1 + y2) / 2 / H
+        central = (0.25 <= cx <= 0.75) and (0.15 <= cy <= 0.90)
+        big = (h_ratio > 0.25) or (a_ratio > 0.03)
+        if keep_all or big or central:
+            protected.append(f)
+        elif _qwen_is_passerby(bgr, f["box"]):
+            removable.append(f)
+        else:
+            protected.append(f)
+    # 臉部框 = bbox 上方 1/4（無 face detector 時的零容忍區）
+    faces = []
+    for p in protected:
+        x1, y1, x2, y2 = [float(v) for v in p["box"]]
+        faces.append([x1, y1, x2, y1 + (y2 - y1) * 0.25])
+    declutter.face_boxes = faces
+    declutter.protect_boxes_px = [p["box"] for p in protected]
+    print(f"[主體保護] 偵測人數={len(uniq)} 保護人數={len(protected)} "
+          f"可移除路人={len(removable)}（大人物/中央/沒把握→保護；臉部零容忍 {len(faces)} 框）")
+    return protected, removable, len(uniq)
+
+
+def _remove_persons_except_largest(bgr, keep_n, types_extra):
+    """Muse 2026-12-14 09:00：主體保護優先。
+
+    前景大人物（bbox 高 >25% 或面積 >3%）、畫面中央人物、qwen 沒把握者 → 全部保護；
+    只有 qwen 明確 PASSERBY 且非中央的小人物才移除。保護區 = bbox 外擴 20px（由
+    declutter.protect_boxes_px 全局強制扣除），臉部框零容忍。
     """
     H, W = bgr.shape[:2]
     _area = lambda f: (f["box"][2]-f["box"][0]) * (f["box"][3]-f["box"][1])
-    # 1) 保護框：全圖偵測（不用分片碎片），單框上限放寬到 75%
-    persons_full = declutter.find_clutter(bgr, ["person"], tiles=False)
-    persons_full = declutter._filter_removable(
-        persons_full, bgr.shape, max_ratio=0.75,
-        min_area=declutter.AGGR_MIN_AREA, min_dim=declutter.AGGR_MIN_DIM)
-    persons_full.sort(key=lambda f: -_area(f))
-    protected = []
-    for f in persons_full:
-        if all(_inter_min_ratio(f["box"], p["box"]) <= 0.75 for p in protected):
+    protected, removable, n_people = _collect_protected_people(bgr, keep_all=False)
+    if len(protected) < keep_n:
+        removable.sort(key=lambda f: -_area(f))
+        for f in list(removable):
             protected.append(f)
-        if len(protected) >= keep_n:
-            break
-    # 2) 全部偵測（含分片）用來找目標；保護不足時退回最大碎片
-    persons = declutter.find_clutter(bgr, ["person"])
-    persons = declutter._filter_removable(
-        persons, bgr.shape, min_area=declutter.AGGR_MIN_AREA,
-        min_dim=declutter.AGGR_MIN_DIM)
-    persons.sort(key=lambda f: -_area(f))
-    if not protected:
-        protected = persons[:keep_n]
+            removable.remove(f)
+            if len(protected) >= keep_n:
+                break
     prot_boxes_px = [p["box"] for p in protected]
     _prot_masks = [p["mask"] for p in protected if p.get("mask") is not None]
-    targets = [f for f in persons
+    targets = [f for f in removable
                if all(_inter_min_ratio(f["box"], p["box"]) <= 0.5 for p in protected)]
-    print(f"[主體保護] 全圖偵測 {len(persons_full)} 人、分片合計 {len(persons)} 人，"
-          f"保留 {len(protected)} 位前景主體（完整 bbox），移除其餘 {len(targets)} 人")
     declutter.last_protected = [{
         "label": p["label"],
         "box_pct": [p["box"][0]/W*100, p["box"][1]/H*100, p["box"][2]/W*100, p["box"][3]/H*100],
         "mask": p.get("mask"),
     } for p in protected]
-    targets.sort(key=lambda f: (f["box"][2]-f["box"][0]) * (f["box"][3]-f["box"][1]))
+    print(f"[主體保護] 保留 {len(protected)} 位主體（大人物/中央/沒把握），"
+          f"移除其餘 {len(targets)} 人")
+    targets.sort(key=lambda f: _area(f))
     cur = bgr
     removed_labels = {}
     n_done = 0
@@ -158,14 +253,17 @@ def _remove_persons_except_largest(bgr, keep_n, types_extra):
         # 非人物雜物清理也必須扣除主體保護區（Muse v12 #3：ig06 臉/手）
         _prot_pct = [[p["box"][0]/W*100, p["box"][1]/H*100,
                       p["box"][2]/W*100, p["box"][3]/H*100] for p in protected]
+        _kept_prot = declutter.last_protected  # declutter() 會清空，先保存供驗收回報
         cleaned, removed2 = declutter.declutter(
             cur, [t for t in types_extra if t != "person"],
-            aggressive_people=False, protect_boxes_pct=_prot_pct)
+            aggressive_people=False, protect_boxes_pct=_prot_pct,
+            protect_masks=_prot_masks)
+        declutter.last_protected = _kept_prot
         if cleaned is not None:
             cur = cleaned
             for f in removed2:
                 removed_labels[f["label"]] = removed_labels.get(f["label"], 0) + 1
-    return cur, removed_labels, len(persons), n_done
+    return cur, removed_labels, n_people, n_done
 
 
 def _remove_except_largest_vehicle(bgr):
@@ -203,6 +301,80 @@ def _remove_except_largest_vehicle(bgr):
             n_done += 1
             labels[f["label"]] = labels.get(f["label"], 0) + 1
     return cur, labels, len(found), n_done
+
+
+def _repair_ig10_right_ghost(cur_bgr, orig_bgr, protected):
+    """Muse 20:08：ig10 右側仍有半透明人形殘影 → 第二輪只用 LaMa 清除。
+
+    遮罩來源：右側剩餘 person 分割遮罩 + 原圖/成品中度差異（4~25，即只被移除一半的人形）
+    的連通塊；主體分割遮罩外擴 8px 後扣除，絕對不碰前景主體。
+    """
+    H, W = cur_bgr.shape[:2]
+    x_from = int(W * 0.58)
+    y_from, y_to = int(H * 0.35), int(H * 0.80)
+
+    # 主體排除區（優先用分割遮罩，沒有才退回 bbox）
+    excl = np.zeros((H, W), np.uint8)
+    prot_boxes = []
+    for p in (protected or []):
+        b = p.get("box_pct")
+        if b:
+            prot_boxes.append([b[0] / 100 * W, b[1] / 100 * H,
+                               b[2] / 100 * W, b[3] / 100 * H])
+        mk = p.get("mask")
+        if mk is not None:
+            if mk.shape[:2] != (H, W):
+                mk = cv2.resize(mk, (W, H), interpolation=cv2.INTER_NEAREST)
+            excl = np.maximum(excl, (mk > 127).astype(np.uint8) * 255)
+    if excl.sum() == 0:
+        for b in prot_boxes:
+            x1, y1, x2, y2 = [int(v) for v in b]
+            excl[max(0, y1):min(H, y2), max(0, x1):min(W, x2)] = 255
+    excl = cv2.dilate(excl, np.ones((17, 17), np.uint8))  # 主體外擴 8px
+
+    ghost = np.zeros((H, W), np.uint8)
+    for det in declutter.find_clutter(cur_bgr, ["person"]):
+        b = det["box"]
+        if b[2] < x_from:            # 只處理右側
+            continue
+        if any(_inter_min_ratio(b, pb) > 0.5 for pb in prot_boxes):
+            continue                 # 主體自身的碎片，動不得
+        mk = det.get("mask")
+        if mk is None:
+            continue
+        if mk.shape[:2] != (H, W):
+            mk = cv2.resize(mk, (W, H), interpolation=cv2.INTER_NEAREST)
+        ghost = np.maximum(ghost, (mk > 127).astype(np.uint8) * 255)
+    ghost = cv2.dilate(ghost, np.ones((11, 11), np.uint8))  # 人形邊緣 5px
+
+    # 中度差異 = 原圖還看得出、但成品只剩半透明的人形像素
+    if orig_bgr is not None and orig_bgr.shape[:2] == (H, W):
+        diff = np.abs(cur_bgr.astype(np.int16) - orig_bgr.astype(np.int16)).mean(axis=2)
+        mod = ((diff >= 5) & (diff < 25)).astype(np.uint8)
+        zone = np.zeros_like(mod)
+        zone[y_from:y_to, x_from:W] = 1
+        mod *= zone
+        n, lab, stats, _ = cv2.connectedComponentsWithStats(mod, 8)
+        kept = np.zeros_like(mod)
+        for i in range(1, n):
+            if int(stats[i, cv2.CC_STAT_AREA]) >= 150:
+                kept[lab == i] = 1
+        ghost = np.maximum(ghost, cv2.dilate(kept, np.ones((5, 5), np.uint8)) * 255)
+
+    ghost[excl > 0] = 0
+    npx = int((ghost > 0).sum())
+    if npx < 50:
+        print(f"[ig10 右側殘影] 無可修補像素（{npx}px），略過")
+        return cur_bgr, 0
+    print(f"[ig10 右側殘影] 第二輪：person 分割 + 中度差異共 {npx:,}px，"
+          f"主體分割外擴 8px 已扣除，後端=LaMa")
+    out = declutter._inpaint_region(cur_bgr, ghost, backend="lama")
+    if out is None:
+        print("[ig10 右側殘影] LaMa 失敗，保留原成品")
+        return cur_bgr, 0
+    declutter.last_masks.append(ghost)
+    print("[ig10 右側殘影] LaMa 硬貼回完成（無 alpha 混合）")
+    return out, 1
 
 
 def _wire_remove(bgr: np.ndarray) -> tuple[np.ndarray, int]:
@@ -248,6 +420,9 @@ def run_one(tag: str) -> dict:
     raw = open(f"out/line_{tag}_orig.jpg", "rb").read()
     declutter.last_masks.clear()
     declutter.ghost_repairs = 0
+    declutter.face_boxes = []
+    declutter.protect_boxes_px = []
+    _PASSERBY_CACHE.clear()
     work = raw
     mode = MODE.get(tag, "aggressive")
     rep = {"tag": tag, "crop": None, "crop_sides": {"L": 0, "T": 0, "R": 0, "B": 0},
@@ -255,7 +430,7 @@ def run_one(tag: str) -> dict:
            "executed": False, "removed": {}, "reason": "", "repairs": 0}
 
     # 1) 構圖裁切（先裁）；主體保護模式（protect*）不裁切——避免裁到受保護主體
-    if mode.startswith("protect") or tag in NO_CROP:
+    if mode.startswith("protect") or mode == "keep_people" or tag in NO_CROP:
         print("[裁切] 不裁切（主體保護/全畫面偵測模式）")
         crop_info = None
     else:
@@ -289,6 +464,11 @@ def run_one(tag: str) -> dict:
     aggressive = True
     labels = {}
     residue_n = 0
+    ghost_extra = 0
+    keep_masks = None
+    keep_boxes_pct = None
+    rep["n_people"] = 0
+    rep["n_protected"] = 0
 
     if mode == "crop_grade_only":
         rep["detected"] = 0
@@ -299,6 +479,8 @@ def run_one(tag: str) -> dict:
         cleaned, rlabels, n_det, n_done = _remove_persons_except_largest(
             bgr, keep_n, types)
         rep["detected"] = n_det
+        rep["n_people"] = n_det
+        rep["n_protected"] = len(declutter.last_protected or [])
         labels = rlabels
         if n_done or rlabels:
             rep["executed"] = True
@@ -307,6 +489,11 @@ def run_one(tag: str) -> dict:
         else:
             rep["reason"] = "保護模式下無可移除目標"
         print(f"[主體保護] 已移除 {n_done} 人＋雜物 {rlabels}")
+        # Muse 20:08：ig10 右側半透明人形殘影，第二輪只交給 LaMa
+        if tag == "ig10" and rep["executed"]:
+            bgr, ghost_extra = _repair_ig10_right_ghost(
+                bgr, bgr_of(raw), declutter.last_protected)
+            work = jpg_of(bgr)
     elif mode == "protect_car1":
         cleaned, rlabels, n_det, n_done = _remove_except_largest_vehicle(bgr)
         rep["detected"] = n_det
@@ -321,11 +508,26 @@ def run_one(tag: str) -> dict:
     else:
         # Muse 逐張預期：ig01-ig05/ig09 明確要求移除人群（場景判定 flake 不否決）
         force_aggr = tag in ("ig01", "ig02", "ig03", "ig04", "ig05", "ig09")
-        if (mode == "keep_person" or is_about) and not force_aggr:
-            # ig07 / 人像主體：不動人
+        if (mode in ("keep_person", "keep_people") or is_about) and not force_aggr:
+            # ig07 / 人像主體 / 團體照：不動人
             aggressive = False
             types = [t for t in types if t != "person"]
-            print("[主體保護] 保留人物，只清非人物雜物")
+            if tag in KEEP_LARGE_VEHICLES:
+                types = [t for t in types if t not in ("car", "truck", "bus")]
+                print("[主體保護] 保留人物與大型車輛（站體/列車），只清小雜物")
+            else:
+                print("[主體保護] 保留人物，只清非人物雜物")
+            # 2026-12-14 09:00 Muse：只清雜物時，用人形分割遮罩 + bbox 保護所有人物，
+            # 避免背包/行李箱遮罩壓到人體或臉（主體保護區與遮罩重疊必須為 0）
+            _prot_people, _rem_people, _n_people = _collect_protected_people(
+                bgr, keep_all=True)
+            keep_masks = [p.get("mask") for p in _prot_people if p.get("mask") is not None]
+            keep_boxes_pct = [[p["box"][0]/bgr.shape[1]*100, p["box"][1]/bgr.shape[0]*100,
+                               p["box"][2]/bgr.shape[1]*100, p["box"][3]/bgr.shape[0]*100]
+                              for p in _prot_people]
+            rep["n_people"] = _n_people
+            rep["n_protected"] = len(_prot_people)
+            print(f"[主體保護] 人物分割遮罩 {len(keep_masks)} 個 + bbox 外擴 20px 已加入保護")
         else:
             probe = declutter.find_clutter(bgr, ["person"])
             frame = bgr.shape[0] * bgr.shape[1]
@@ -350,7 +552,9 @@ def run_one(tag: str) -> dict:
 
         cleaned, removed = declutter.declutter_full(
             bgr, types, passes=4, aggressive_people=aggressive,
-            force_backend=("lama" if mode == "lama" else None))
+            force_backend=("lama" if mode == "lama" else None),
+            protect_boxes_pct=keep_boxes_pct,
+            protect_masks=keep_masks)
         if cleaned is None:
             rep["reason"] = declutter.last_error or "未執行"
             print(f"[移除] ✗ 未執行：{rep['reason']}")
@@ -427,7 +631,7 @@ def run_one(tag: str) -> dict:
             print(f"[提亮] 跳過: {e}")
 
     rep["removed"] = labels
-    rep["repairs"] = int(getattr(declutter, "ghost_repairs", 0)) + residue_n
+    rep["repairs"] = int(getattr(declutter, "ghost_repairs", 0)) + residue_n + ghost_extra
 
     # 4) 存檔 + 修後偵測複驗
     fin_bgr = bgr_of(polished)
@@ -450,6 +654,33 @@ def run_one(tag: str) -> dict:
         mm = cv2.resize(m, (fw, fh), interpolation=cv2.INTER_NEAREST)
         max_block = max(max_block, float((mm > 0).mean() * 100))
         real = np.maximum(real, mm)
+    # 2026-12-14 09:00 Muse：保護區（bbox 外擴 20px）與遮罩重疊必須為 0
+    _prot_px = []
+    if keep_boxes_pct:
+        _prot_px = [[b[0]/100*fw, b[1]/100*fh, b[2]/100*fw, b[3]/100*fh]
+                    for b in keep_boxes_pct]
+    else:
+        for _p in (declutter.last_protected or []):
+            _b = _p.get("box_pct") or []
+            if len(_b) >= 4:
+                _prot_px.append([_b[0]/100*fw, _b[1]/100*fh,
+                                 _b[2]/100*fw, _b[3]/100*fh])
+    _pad20 = max(10, int(fw * 20.0 / 1080.0))
+    _prot_area = np.zeros((fh, fw), np.uint8)
+    for _b in _prot_px:
+        x1 = max(0, int(_b[0]) - _pad20); y1 = max(0, int(_b[1]) - _pad20)
+        x2 = min(fw, int(round(_b[2])) + _pad20); y2 = min(fh, int(round(_b[3])) + _pad20)
+        if x2 > x1 and y2 > y1:
+            _prot_area[y1:y2, x1:x2] = 255
+    _face_area = np.zeros((fh, fw), np.uint8)
+    for _fb in (declutter.face_boxes or []):
+        x1 = max(0, int(_fb[0])); y1 = max(0, int(_fb[1]))
+        x2 = min(fw, int(round(_fb[2]))); y2 = min(fh, int(round(_fb[3])))
+        if x2 > x1 and y2 > y1:
+            _face_area[y1:y2, x1:x2] = 255
+    rep["prot_overlap"] = int(((real > 0) & (_prot_area > 0)).sum())
+    rep["face_overlap"] = int(((real > 0) & (_face_area > 0)).sum())
+    rep["n_removed_people"] = int((rep.get("removed") or {}).get("路人", 0))
     cv2.imwrite(f"out/line_{tag}_mask.png", real)
     open(f"out/line_{tag}_fixed.jpg", "wb").write(polished)
     rep["mask_pct"] = float((real > 0).mean() * 100)
@@ -459,12 +690,15 @@ def run_one(tag: str) -> dict:
     _nfb = rep.get("nf_before") or (0, 0)
     _nfa = rep.get("nf_after") or (0, 0)
     _prot = declutter.last_protected or []
-    _prot_txt = "、".join(
-        f"{p['label']}[{p['box_pct'][0]:.0f},{p['box_pct'][1]:.0f},"
-        f"{p['box_pct'][2]:.0f},{p['box_pct'][3]:.0f}]" for p in _prot) or "無（全數清除）"
+    if mode == "keep_people":
+        _prot_txt = "全體人物保留（不進遮罩）"
+    else:
+        _prot_txt = "、".join(
+            f"{p['label']}[{p['box_pct'][0]:.0f},{p['box_pct'][1]:.0f},"
+            f"{p['box_pct'][2]:.0f},{p['box_pct'][3]:.0f}]" for p in _prot) or "無（全數清除）"
     # 自檢：修後偵測=0，或僅剩受保護主體（protect 模式）→ 通過
     _self_pass = (rep.get("detected_after", -1) == 0) or mode.startswith("protect") \
-        or mode in ("keep_person", "crop_grade_only")
+        or mode in ("keep_person", "keep_people", "crop_grade_only")
     report_txt = (
         f"{tag} 驗收回報（{ITEMS.get(tag, '')}）\n"
         f"剪裁 L{cs['L']}% T{cs['T']}% R{cs['R']}% B{cs['B']}%"
@@ -474,6 +708,9 @@ def run_one(tag: str) -> dict:
         f"遮罩佔畫面（聯集）: {rep['mask_pct']:.1f}%\n"
         f"最大單塊佔比: {rep['max_block_pct']:.1f}%\n"
         f"主體保護範圍: {_prot_txt}\n"
+        f"主體保護統計: 偵測人數={rep.get('n_people', 0)} 保護人數={rep.get('n_protected', 0)} "
+        f"移除人數={rep.get('n_removed_people', 0)} "
+        f"保護區∩遮罩={rep.get('prot_overlap', 0)}px 臉部∩遮罩={rep.get('face_overlap', 0)}px\n"
         f"移除: {rem_txt}\n"
         f"重修次數（鬼影+殘留）: {rep['repairs']}\n"
         f"自檢結果: {'通過' if _self_pass else '未通過（修後仍有偵測）'}\n"
@@ -483,6 +720,9 @@ def run_one(tag: str) -> dict:
     open(f"out/line_{tag}_report.txt", "w", encoding="utf-8").write(report_txt)
     print(f"[存檔] out/line_{tag}_fixed.jpg（{fw}x{fh}）遮罩 {rep['mask_pct']:.1f}%"
           f" 最大單塊 {max_block:.1f}% 修後偵測 {rep['detected_after']} 重修 {rep['repairs']} 次")
+    print(f"[主體保護] 偵測人數={rep.get('n_people', 0)} 保護人數={rep.get('n_protected', 0)} "
+          f"移除人數={rep.get('n_removed_people', 0)} 遮罩={rep['mask_pct']:.2f}% "
+          f"保護區∩遮罩={rep.get('prot_overlap', 0)}px 臉部∩遮罩={rep.get('face_overlap', 0)}px")
     print(f"[回報] out/line_{tag}_report.txt")
     return rep
 

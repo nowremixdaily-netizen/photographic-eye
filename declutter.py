@@ -122,6 +122,14 @@ last_masks: list = []
 ghost_repairs = 0  # 鬼影重修次數（declutter_full 開頭歸零）
 last_protected: list = []  # 主體保護範圍（驗收回報用）
 
+# 2026-12-14 09:00 Muse：臉部零容忍。呼叫端（ig_batch）設定受保護人物的臉部框
+# （全圖像素座標 x1,y1,x2,y2）；任何修補遮罩在 dilation 後都不得侵入，重疊即扣除。
+face_boxes: list = []
+
+# 2026-12-14 09:00 Muse：主體保護 bbox（像素座標）。呼叫端設定後，任何遮罩都必須
+# 扣除「bbox 外擴 20px」，且修復目標若幾乎落在保護框內一律不處理。
+protect_boxes_px: list = []
+
 
 def _dlog(msg: str) -> None:
     """declutter 內部紀錄：print（進 uvicorn stdout）+ UTF-8 寫 logs/declutter.log。
@@ -142,6 +150,63 @@ def _dlog(msg: str) -> None:
             f.write(f"[{_dt.datetime.now().strftime('%m-%d %H:%M:%S')}] {msg}\n")
     except Exception:
         pass
+
+
+def _apply_face_protection(mask: np.ndarray, h: int, w: int, where: str) -> tuple[np.ndarray, int]:
+    """Muse 2026-12-14：臉部零容忍。
+
+    受保護人物的臉部框（face_boxes）不允許任何修補遮罩侵入；重疊像素一律扣除。
+    回傳 (mask, 重疊像素數)。
+    """
+    if not face_boxes:
+        return mask, 0
+    fb_all = np.zeros((h, w), np.uint8)
+    for fb in face_boxes:
+        if fb is None or len(fb) < 4:
+            continue
+        x1 = max(0, int(fb[0])); y1 = max(0, int(fb[1]))
+        x2 = min(w, int(round(fb[2]))); y2 = min(h, int(round(fb[3])))
+        if x2 <= x1 or y2 <= y1:
+            continue
+        fb_all[y1:y2, x1:x2] = 255
+    if fb_all.sum() == 0:
+        return mask, 0
+    ov = int(((mask > 0) & (fb_all > 0)).sum())
+    if ov:
+        mask = mask.copy()
+        mask[fb_all > 0] = 0
+        _dlog(f"臉部零容忍（{where}）：遮罩與臉重疊 {ov}px，已全部扣除")
+    return mask, ov
+
+
+def _box_inter_frac(a, b) -> float:
+    """交集 / a 面積（判斷偵測框是否幾乎落在保護框內）。"""
+    ix1 = max(a[0], b[0]); iy1 = max(a[1], b[1])
+    ix2 = min(a[2], b[2]); iy2 = min(a[3], b[3])
+    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    aa = (a[2] - a[0]) * (a[3] - a[1])
+    return inter / (aa + 1e-9)
+
+
+def _apply_protect_boxes(mask: np.ndarray, h: int, w: int, where: str) -> tuple[np.ndarray, int]:
+    """Muse 2026-12-14：主體 bbox 外擴 20px 從遮罩扣除（dilation 之後執行）。"""
+    if not protect_boxes_px:
+        return mask, 0
+    pad = max(10, int(w * 20.0 / 1080.0))
+    before = int((mask > 0).sum())
+    mask = mask.copy()
+    for pb in protect_boxes_px:
+        if pb is None or len(pb) < 4:
+            continue
+        x1 = max(0, int(pb[0]) - pad); y1 = max(0, int(pb[1]) - pad)
+        x2 = min(w, int(round(pb[2])) + pad); y2 = min(h, int(round(pb[3])) + pad)
+        if x2 > x1 and y2 > y1:
+            mask[y1:y2, x1:x2] = 0
+    after = int((mask > 0).sum())
+    removed = before - after
+    if removed:
+        _dlog(f"主體保護（{where}）：bbox 外擴 {pad}px 扣除 {removed}px")
+    return mask, removed
 
 
 def _load_lock_get():
@@ -837,7 +902,8 @@ def _patch_darkness(bgr: np.ndarray, box: list[float]) -> Optional[float]:
 
 
 def _ghost_repair(bgr: np.ndarray, out: np.ndarray, mask: np.ndarray,
-                  backend: str = "lama") -> np.ndarray:
+                  backend: str = "lama",
+                  protect_masks: list | None = None) -> np.ndarray:
     """自檢重修迴圈（Muse v9/v10）：相似度過高（鬼影）/區內再偵測到人車/修復區過糊
     → 擴大遮罩重修，最多 2 次並計數（ghost_repairs）。模糊修復改走備援後端。"""
     global ghost_repairs
@@ -900,6 +966,23 @@ def _ghost_repair(bgr: np.ndarray, out: np.ndarray, mask: np.ndarray,
             _x2 = min(w, int(round(_bp[2] / 100 * w)) + _pad)
             _y2 = min(h, int(round(_bp[3] / 100 * h)) + _pad)
             sub[_y1:_y2, _x1:_x2] = 0
+        # 2026-12-13 20:13：keep_people 模式的人形遮罩保護（重修不得壓到人）
+        if protect_masks:
+            _pm_all = np.zeros((h, w), np.uint8)
+            for _pm in protect_masks:
+                if _pm is None:
+                    continue
+                if _pm.shape[:2] != (h, w):
+                    _pm = cv2.resize(_pm, (w, h), interpolation=cv2.INTER_NEAREST)
+                _pm_all = np.maximum(_pm_all, (_pm > 127).astype(np.uint8) * 255)
+            if _pm_all.sum() > 0:
+                _pm_pad = max(3, int(w * 4.0 / 1080.0))
+                _pm_all = cv2.dilate(_pm_all, np.ones((_pm_pad * 2 + 1,) * 2, np.uint8))
+                sub[_pm_all > 0] = 0
+        # 主體 bbox 外擴 20px（全局保護）
+        sub, _ = _apply_protect_boxes(sub, h, w, f"鬼影重修#{attempt+1}")
+        # 臉部零容忍：重修遮罩 dilation 之後才扣，絕不侵入臉（Muse 2026-12-14）
+        sub, _ = _apply_face_protection(sub, h, w, f"鬼影重修#{attempt+1}")
         if (sub > 0).sum() < 30:
             return out
         # 模糊修復改走備援後端（LaMa 糊 → SDXL 原生；反之亦然）
@@ -931,11 +1014,14 @@ def declutter(bgr: np.ndarray, allowed_types: list[str],
               aggressive_people: bool = False,
               conf: float = YOLO_CONF,
               force_backend: str | None = None,
-              protect_boxes_pct: list | None = None) -> tuple[Optional[np.ndarray], list[dict]]:
+              protect_boxes_pct: list | None = None,
+              protect_masks: list | None = None) -> tuple[Optional[np.ndarray], list[dict]]:
     """Single pass: detect(yolo11l-seg) → mask(seg合併+膨脹+影子) → inpaint(SDXL/LaMa)
     → 差異檢查。任何一步失敗回 (None, []) 並把原因寫進 last_error。
 
     protect_boxes_pct：呼叫端指定的受保護主體框（百分比），外擴 40px 從遮罩扣除（Muse v12 #3）。
+    protect_masks：受保護主體的分割遮罩（全圖 uint8）。團體/家庭/情侶照只清雜物時，
+    用實際人形遮罩（外擴 4px）扣除，避免清背包/行李箱時把人體一起抹掉。
     """
     global last_error
     last_error = ""
@@ -954,6 +1040,21 @@ def declutter(bgr: np.ndarray, allowed_types: list[str],
     if not found:
         last_error = "目標都被安全上限過濾（太大/太小）"
         return None, []
+
+    # Muse 2026-12-14：受保護主體（bbox 外擴 20px）不列入移除目標
+    if protect_boxes_px:
+        _padf = max(10, int(bgr.shape[1] * 20.0 / 1080.0))
+        _kept = []
+        for f in found:
+            if any(_box_inter_frac(f["box"], pb) > 0.35 for pb in protect_boxes_px):
+                continue
+            _kept.append(f)
+        if len(_kept) != len(found):
+            _dlog(f"主體保護：排除 {len(found)-len(_kept)} 個落在保護區的偵測目標")
+        found = _kept
+        if not found:
+            last_error = "全數目標皆為受保護主體，不移除"
+            return None, []
 
     # 人數上限：保守模式只清極少數小路人；明確干擾時可清較多人
     person_items = [f for f in found if f.get("cls") == 0]
@@ -1032,6 +1133,24 @@ def declutter(bgr: np.ndarray, allowed_types: list[str],
             _y2 = min(_hh, int(round(_bp[3] / 100 * _hh)) + _pad2)
             mask[_y1:_y2, _x1:_x2] = 0
         _dlog(f"呼叫端主體保護區扣除：{protect_boxes_pct}")
+    # 主體 bbox 外擴 20px（全局保護，含大型前景人物）
+    mask, _ = _apply_protect_boxes(mask, _hh, _ww, "declutter")
+    # 呼叫端指定保護「分割遮罩」（2026-12-13 20:13 第二批：團體照只清雜物）
+    if protect_masks:
+        _pm_all = np.zeros((_hh, _ww), np.uint8)
+        for _pm in protect_masks:
+            if _pm is None:
+                continue
+            if _pm.shape[:2] != (_hh, _ww):
+                _pm = cv2.resize(_pm, (_ww, _hh), interpolation=cv2.INTER_NEAREST)
+            _pm_all = np.maximum(_pm_all, (_pm > 127).astype(np.uint8) * 255)
+        if _pm_all.sum() > 0:
+            _pm_pad = max(3, int(_ww * 4.0 / 1080.0))
+            _pm_all = cv2.dilate(_pm_all, np.ones((_pm_pad * 2 + 1,) * 2, np.uint8))
+            mask[_pm_all > 0] = 0
+            _dlog(f"呼叫端主體分割遮罩保護：{len(protect_masks)} 個，外擴 {_pm_pad}px")
+    # 臉部零容忍：所有 dilation 完成後才扣（Muse 2026-12-14）
+    mask, _face_ov = _apply_face_protection(mask, _hh, _ww, "declutter")
     mask_ratio = float((mask > 0).sum()) / float(mask.size)
     # 全部受保護主體框（Muse 19:11：不只第一位；ig06 兩位前景人物都要保護）
     _subj_box = [list(_p["box"]) for _p in _protected] or None
@@ -1077,7 +1196,7 @@ def declutter(bgr: np.ndarray, allowed_types: list[str],
         if not ok_any:
             last_error = "遮罩太大且全部分區修復失敗"
             return None, []
-        current = _ghost_repair(bgr, current, mask, backend=backend)
+        current = _ghost_repair(bgr, current, mask, backend=backend, protect_masks=protect_masks)
         _dlog(f"完成，移除 {len(found)} 項（分區 {len(batches)} 批，{time.time()-t0:.1f}s）")
         return current, found
 
@@ -1111,7 +1230,7 @@ def declutter(bgr: np.ndarray, allowed_types: list[str],
     last_masks.append(mask)
 
     # 鬼影檢查：修復區內仍有人形殘影 → 高強度重修該區（Muse ig02 修正）
-    out = _ghost_repair(bgr, out, mask, backend=backend)
+    out = _ghost_repair(bgr, out, mask, backend=backend, protect_masks=protect_masks)
 
     # LaMa 補暗斑：修補區明顯比外圍暗 → 用原圖周邊重修一次
     if backend == "lama":
@@ -1138,7 +1257,8 @@ def declutter_full(bgr: np.ndarray, allowed_types: list[str],
                     passes: int = 2,
                     aggressive_people: bool = False,
                     force_backend: str | None = None,
-                    protect_boxes_pct: list | None = None) -> tuple[Optional[np.ndarray], list[dict]]:
+                    protect_boxes_pct: list | None = None,
+                    protect_masks: list | None = None) -> tuple[Optional[np.ndarray], list[dict]]:
     """Multi-pass：修完再偵測殘留，補刀到乾淨。回傳 (final_bgr, all_removed)。
 
     第 2+ 輪偵測門檻降到 _LATER_PASS_CONF（抓殘留的小/遠目標）。
@@ -1154,7 +1274,8 @@ def declutter_full(bgr: np.ndarray, allowed_types: list[str],
         cleaned, removed = declutter(current, allowed_types,
                                      aggressive_people=aggressive_people, conf=c,
                                      force_backend=force_backend,
-                                     protect_boxes_pct=protect_boxes_pct)
+                                     protect_boxes_pct=protect_boxes_pct,
+                                     protect_masks=protect_masks)
         if cleaned is None:
             break
         current = cleaned
@@ -1190,6 +1311,7 @@ def _sweep_tiny_people(bgr: np.ndarray) -> tuple[Optional[np.ndarray], list[dict
     if not tiny:
         return None, []
     mask = build_mask(bgr, tiny)
+    mask, _ = _apply_face_protection(mask, bgr.shape[0], bgr.shape[1], "小人掃尾")
     ratio = float((mask > 0).sum()) / float(mask.size)
     if ratio > 0.06:
         _dlog(f"小人掃尾跳過：遮罩 {ratio*100:.1f}% 過大（誤報風險）")
@@ -1254,6 +1376,12 @@ def remove_object_at(bgr: np.ndarray, bbox_pct: list[float],
         if (mask > 0).sum() < 30:
             last_error = "遮罩全在主體保護區內，跳過"
             return None, []
+    # 臉部零容忍：遮罩碰到任何受保護人物的臉 → 整塊跳過（該人物視為保護）
+    mask, _ = _apply_protect_boxes(mask, h, w, "remove_object_at")
+    mask, _face_ov = _apply_face_protection(mask, h, w, "remove_object_at")
+    if _face_ov > 0:
+        last_error = "遮罩與臉重疊，整塊改為保護（臉部零容忍）"
+        return None, []
     mask_ratio = float((mask > 0).sum()) / float(mask.size)
     if mask_ratio > MASK_RATIO_MAX:
         last_error = f"遮罩太大（{mask_ratio*100:.1f}%）"

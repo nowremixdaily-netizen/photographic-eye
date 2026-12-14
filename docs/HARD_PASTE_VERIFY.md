@@ -110,3 +110,54 @@ ig10 遮罩略升是因為多移除 4 位背景遊客（34→38），非主體�
 3. LaMa 為預設後端（ig06 6.80% 大塊與 ig10 各小塊的日誌皆為 `後端=lama`）；≥8% 的塊會標註 `大遮罩優先 LaMa` 並在分區修復／`_ghost_repair` 中強制 LaMa，SDXL 只在 LaMa 不可用或像素差過小時備援。ig06 最大塊 6.80% 未達 8%，但因 LaMa 是預設後端，同樣沒有交給 SDXL 重建人形。
 
 剩下的是貼著主體保護帶的 0.04%–0.15% 小人，屬保守取捨，不影響主體完整與硬貼回正確性。
+
+---
+
+# 主體保護強化（2026-12-14 09:00 Muse 第 1 項）
+
+本輪只改「主體保護」，未動 `INPAINT_CONTEXT_PAD`、後端選擇、prompt、剪裁或調色參數。
+只重跑 `ig11`、`ig20` 兩張，其餘不重跑。
+
+## 1) 修改檔案與行號
+
+| 檔案 | 位置 | 修改 |
+|---|---|---|
+| `declutter.py` | L127–131 | 新增全域 `face_boxes`（臉部零容忍框）與 `protect_boxes_px`（主體 bbox） |
+| `declutter.py` | L155–189 | 新增 `_apply_face_protection()`：遮罩與任何受保護臉框重疊 >0 即全部扣除，回傳重疊像素數 |
+| `declutter.py` | L191–214 | 新增 `_apply_protect_boxes()`：主體 bbox 外擴 20px 從遮罩扣除，於所有 dilation 之後執行 |
+| `declutter.py` | L944–955 | `declutter()`：落在保護框內的偵測目標一律不列入移除（防止大人物被當路人） |
+| `declutter.py` | L983–985 | `_ghost_repair()`：重修遮罩 dilation 後先扣 bbox+20px、再扣臉框，重疊 = 0 才進修復 |
+| `declutter.py` | L1137、L1152–1153 | `declutter()`：主遮罩完成所有膨脹後，扣 bbox+20px 與臉框 |
+| `declutter.py` | L1314 | 遠處小人掃尾也套用臉部零容忍 |
+| `declutter.py` | L1380–1384 | `remove_object_at()`：扣除 bbox+20px；遮罩碰到受保護臉框即整塊跳過（該人物視為保護） |
+| `ig_batch.py` | L129–163 | 新增 `_qwen_is_passerby()`：只有 qwen 明確回答 PASSERBY（且非 SUBJECT/不確定）才算路人 |
+| `ig_batch.py` | L166–208 | 新增 `_collect_protected_people()`：bbox 高 >25% 或面積 >3% 或位於中央主體區（x 25–75%、y 15–90%）→ 保護；其餘需 qwen 明確 PASSERBY 才可移除；`keep_people` 全員保護 |
+| `ig_batch.py` | L211–268 | `_remove_persons_except_largest()` 改用上述保護清單；臉框 = bbox 上方 1/4 |
+| `ig_batch.py` | L522–530 | `keep_people`：所有人形分割遮罩 + bbox 保護，只清非人物雜物 |
+| `ig_batch.py` | L659–682 | 成品輸出後計算「保護區∩遮罩」「臉部∩遮罩」像素，寫入 log 與 report |
+
+## 2) 保護規則（本輪落地）
+
+1. 前景大人物：bbox 高度 > 畫面 25%，或面積 > 畫面 3% → 預設保護。
+2. 畫面中央主體區（中央 x 25–75%、y 15–90%）人物 → 保護。
+3. 其餘人物只有 qwen 明確 `PASSERBY` 才可移除；qwen 沒把握、逾時、格式不符 → 一律保護。
+4. 保護區 = 人物 bbox 外擴 20px；`mask[保護區]=0`，且在所有 dilation 之後才扣除。
+5. 臉部零容忍：臉框（bbox 上方 1/4）與遮罩重疊 >0 → 整塊目標跳過，該人物改為保護；重修遮罩同樣不得侵入臉框。
+6. 每張輸出：偵測人數、保護人數、移除人數、遮罩 %、保護區∩遮罩 px、臉部∩遮罩 px。
+
+## 3) ig11 / ig20 重跑結果（14:xx 本地時間）
+
+| 案例 | 偵測人數 | 保護人數 | 移除人數 | 遮罩 | 保護區∩遮罩 | 臉部∩遮罩 | 移除內容 |
+|---|---|---|---|---|---|---|---|
+| ig11 | 5 | 5 | 0 | **0.00%** | **0 px** | **0 px** | 無（背景路人可少清） |
+| ig20 | 9 | 9 | 0 | **1.62%** | **0 px** | **0 px** | 2車輛、1行李箱（皆在人物保護區外） |
+
+- ig11 成品與原圖像素差 **0.0000**：右側前景女生、中央男子皆完全未動（無鬼影、無糊化）。
+- ig20 人體分割像素差 mean 1.296（僅調色/JPEG），臉部區域最大差 6.3，`>20` 像素 **0 個**；小孩臉完整。
+- 成品：`out/line_ig11_fixed.jpg`、`out/line_ig20_fixed.jpg`（同名覆蓋）；遮罩：`out/line_ig11_mask.png`、`out/line_ig20_mask.png`；報告：同名 `report.txt`。
+- Run log：`%TEMP%\opencode\ig11_20_protect_0900.log`（Tee-Object，UTF-16）。
+
+## 4) 視覺複核（qwen2.5vl:7b）
+
+- ig11：右側女生與原圖完全相同（固定像素差 0），沒有新增鬼影或模糊；VLM 描述的柔焦來自原圖本身。
+- ig20：前景小孩臉部清晰完整，無模糊、塗抹或鬼影；背景人物同樣保留。

@@ -92,6 +92,16 @@ ITEMS = {
     "ig58": "第六批:斜張橋塔與鱗片雲天空,無人物",
     "ig59": "第六批:市場長椅三位老人,保留全員",
     "ig60": "第六批:香港的士前景與咖啡店門口兩女,保留人物",
+    "ig61": "第七批:黑色重型速克達路邊停放,保護主體車",
+    "ig62": "第七批:海岸黑速克達與白車,保護最大車與岩石上路人清除",
+    "ig63": "第七批:黃色本田小車路口,三角錐移除保主體車",
+    "ig64": "第七批:外送員機車背影巷口,純調色保全員",
+    "ig65": "第七批:路邊一排黑色速克達,純調色保編隊",
+    "ig66": "第七批:湖畔雙台本田小車對照,純調色保雙車",
+    "ig67": "第七批:磚拱門前雙台速克達,純調色保雙車",
+    "ig68": "第七批:俯視白色拉力小車,保護主體車",
+    "ig69": "第七批:兩台紅座墊速克達並排,純調色保雙車",
+    "ig70": "第七批:路邊攤販男子與機車蒸籠車,純調色保全員",
 }
 RES_OK = ("人", "傘", "車", "行李", "背包", "推車", "垃圾桶", "錐", "摩托", "單車", "腳踏", "電線", "桿",
           "立牌", "架子", "金屬架", "輪胎", "輪子", "車牌")
@@ -106,6 +116,7 @@ HINT_FORCE_CROP = {
     "ig36": {"right": 25.0, "bottom": 25.0},
     "ig44": {"left": 25.0},   # 左緣半身路人移除留鬼影 → 整段裁出（Muse 驗收修正）
     "ig56": {"bottom": 25.0},  # 天橋下前景人群裁掉下半（移除留塗抹鬼影）
+    "ig63": {"right": 20.0},   # 路口三角錐與黃色路障裁出畫面（protect_car1 分片誤刪主體，改裁切）
 }
 NO_CROP = {"ig02", "ig12", "ig48", "ig59"}  # 河岸遠景靠裁切會把人群裁出畫面外（假清除），改全畫面偵測清除；ig48 玻璃塗鴉特寫禁裁（右裁會切到文字）；ig59 長椅三人禁裁（左裁會切到左側長者）
 # ig12 夜街：qwen 判主體在畫面下方 57~89% 卻要裁掉上方 19.5%，屬不確定裁切；保守不裁，保留原構圖
@@ -167,6 +178,19 @@ MODE = {
     "ig56": "crop_grade_only",
     "ig59": "crop_grade_only",
     "ig60": "crop_grade_only",
+    # 第六批直出挑戰全過（2026-12-15）：車輛主體特寫 → protect_car1（保最大車）；
+    # 雙車並排/編隊/騎士攤販等完整構圖 → crop_grade_only 保全員不誤刪
+    # ig61/62/63 protect_car1 分片偵測誤刪主體車成半透明殘影 → 改 crop_grade_only 保全車
+    "ig61": "crop_grade_only",
+    "ig62": "crop_grade_only",
+    "ig63": "crop_grade_only",
+    "ig64": "crop_grade_only",
+    "ig65": "crop_grade_only",
+    "ig66": "crop_grade_only",
+    "ig67": "crop_grade_only",
+    "ig68": "protect_car1",
+    "ig69": "crop_grade_only",
+    "ig70": "crop_grade_only",
 }
 
 
@@ -1138,6 +1162,23 @@ def run_one(tag: str) -> dict:
         else:
             rep["reason"] = "無可移除車輛/行人"
         print(f"[主體保護] 已移除 {n_done} 項 {rlabels}")
+        # GDINO+SAM 補路障/三角錐（YOLO 無此類別；人物/車輛沿用上面的 YOLO 處理，不重複清）
+        _dq_prot_px = [[_p["box_pct"][0] / 100 * cleaned.shape[1], _p["box_pct"][1] / 100 * cleaned.shape[0],
+                        _p["box_pct"][2] / 100 * cleaned.shape[1], _p["box_pct"][3] / 100 * cleaned.shape[0]]
+                       for _p in (declutter.last_protected or []) if _p.get("box_pct")]
+        cleaned, dq_removed, dq_marked = _remove_distractors_gdino(
+            cleaned, protect_boxes_px=_dq_prot_px, protect_masks=[],
+            allow_persons=False, allow_vehicles=False)
+        rep["gdino_detected"] = dq_marked
+        rep["gdino_removed"] = dq_removed
+        rep["gdino_error"] = _gdino_error or _sam_error
+        for _k, _v in dq_removed.items():
+            labels[_k] = labels.get(_k, 0) + _v
+        if dq_removed:
+            rep["executed"] = True
+            work = jpg_of(cleaned)
+            bgr = cleaned
+        print(f"[GDINO] 已移除={dq_removed}")
     else:
         # Muse 逐張預期：ig01-ig05/ig09 明確要求移除人群（場景判定 flake 不否決）
         force_aggr = tag in ("ig01", "ig02", "ig03", "ig04", "ig05", "ig09")

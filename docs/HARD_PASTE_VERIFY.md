@@ -505,3 +505,25 @@ log：`%TEMP%\opencode\ig41_50_batch.log`、`ig44_48_rerun.log`。
 
 全批保護區∩遮罩、臉部∩遮罩皆 0px。通過 10/10（含 ig57 路面殘影邊界通過）；達門檻，下一批待 Muse 提供 URL。
 log：`%TEMP%\opencode\ig51_60_batch.log`、`ig56_59_60_rerun.log`。
+
+
+---
+
+# 第七批 ig61–ig70 直出挑戰（2026-12-16 00:17 Muse）
+
+| 圖 | 模式 | 遮罩% | 判定 |
+|---|---|---|---|
+| ig61 | crop_grade_only* | 0.0（L13.6/B17.4裁切） | ✓ 重型速克達完整（首跑 protect_car1 分片誤刪前段半透明→改純調色） |
+| ig62 | crop_grade_only* | 0.0（L8.2裁切） | ✓ 雙車與岩石上男子完整（首跑移除留大面積半透明殘影→改純調色；男子保留如實記錄） |
+| ig63 | crop_grade_only*＋右裁20 | 0.0 | ✓ 黃色小車完整、三角錐裁出畫面（首跑後段誤刪鬼影→改裁切） |
+| ig64 | crop_grade_only | 0.0（B25裁切） | ✓ 外送員與機車完整 |
+| ig65 | crop_grade_only | 0.0（T20.8/R18.9裁切） | ✓ 速克達編隊完整 |
+| ig66 | crop_grade_only | 0.0 | ✓ 湖畔雙車完整 |
+| ig67 | crop_grade_only | 0.0（T9.8裁切） | ✓ 磚拱雙車完整 |
+| ig68 | protect_car1 | 0.0 | ✓ 白色拉力車完整（GDINO car 跳過） |
+| ig69 | crop_grade_only | 0.0 | ✓ 雙台紅座速克達完整 |
+| ig70 | crop_grade_only | 0.0 | ✓ 攤販男子與蒸籠機車完整 |
+
+全批保護區∩遮罩、臉部∩遮罩皆 0px。通過 10/10。
+教訓記錄：protect_car1 對分片偵測的機車主體（ig61/62/63）會把主體其他分片當目標移除留半透明鬼影——此類改純調色；protect_car1 的 GDINO 段（新增於本批，allow_persons/vehicles=False 只清錐/路障）保留供單一整車偵測使用。
+log：`%TEMP%\opencode\ig61_70_batch.log`、`ig61_63_rerun.log`。

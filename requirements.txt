@@ -4,3 +4,4 @@ opencv-python>=4.9
 numpy>=1.26
 Pillow>=9.0
 requests>=2.31
+pillow-heif>=0.18  # HEIC/HEIF/AVIF 解碼（另有 ffmpeg 後備，本機 SAC 封鎖 native DLL 時靠 ffmpeg）

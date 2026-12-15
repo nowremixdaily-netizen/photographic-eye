@@ -15,6 +15,8 @@ import base64
 import io
 import json
 import os
+import shutil
+import subprocess
 import threading
 import time
 import uuid
@@ -24,10 +26,26 @@ import numpy as np
 import requests
 from fastapi import BackgroundTasks, FastAPI, Request
 from fastapi.responses import JSONResponse, Response
-from PIL import Image
+from PIL import Image, ImageFile, ImageOps
 
 import polish
 import scoring
+
+# 照片不分格式：Pillow 原生支援 JPEG/PNG/WebP/BMP/GIF/TIFF 等，HEIC/HEIF/AVIF 靠 pillow-heif 補上。
+# 裁切/截斷的檔案盡量搶救（LOAD_TRUNCATED_IMAGES），讀不到才回錯誤。
+try:
+    import pillow_heif
+
+    for _reg_name in ("register_heif_opener", "register_avif_opener"):
+        _reg = getattr(pillow_heif, _reg_name, None)
+        if _reg is not None:
+            try:
+                _reg()
+            except Exception:
+                pass
+except Exception:
+    pass
+ImageFile.LOAD_TRUNCATED_IMAGES = True
 
 BASE_DIR = Path(__file__).resolve().parent
 OUT_DIR = BASE_DIR / "out"
@@ -281,6 +299,11 @@ def _process_photo_inner(user_id: str, message_id: str) -> dict:
     raw = download_line_content(message_id)
     if raw is None:
         return {"failed": "照片下載失敗（可能超過保留期），請重傳"}
+    # 不分檔案格式：先統一解碼成 RGB JPEG，後續管線只吃標準照片位元組
+    normalized = _normalize_photo_bytes(raw)
+    if normalized is None:
+        return {"failed": "這張圖我讀不到，可能是檔案損壞或傳輸不完整。換一張照片再傳一次好嗎？"}
+    raw = normalized
 
     # 1) 雙評審維度分析（大眾 + 技術）
     _log(f"雙評審評分中… ({len(raw)} bytes)")
@@ -295,7 +318,7 @@ def _process_photo_inner(user_id: str, message_id: str) -> dict:
             return {"failed": None,
                     "line": "評分服務暫時不線上，但攝影眼仍先把照片修好了 👀✨",
                     "image_url": f"{public_base_url()}/files/{name}"}
-        return {"failed": "這張圖我處理不了（可能不是 JPEG/PNG）。換一張試試？"}
+        return {"failed": "這張圖我處理不了，可能是檔案損壞或傳輸不完整。換一張照片再傳一次好嗎？"}
 
     # 2) 場景判定：主體是什麼、有沒有雜物/廣角失真
     _log("場景判定中（主體/雜物/失真）…")
@@ -503,7 +526,7 @@ def _process_photo_inner(user_id: str, message_id: str) -> dict:
     # 3) B4：三風格競賽 — 一律輸出最佳修圖版（原圖不參賽；分數低於原圖仍輸出）
     base = polish.polish_image(work_raw, feedback=s0, strength=2)
     if base is None:
-        return {"failed": "這張圖我處理不了（可能不是 JPEG/PNG）。換一張試試？"}
+        return {"failed": "這張圖我處理不了，可能是檔案損壞或傳輸不完整。換一張照片再傳一次好嗎？"}
 
     best_bytes, best_s1, best_style, best_cand = None, None, "", -1
     best_polished = -1  # 修圖版最高分
@@ -615,6 +638,84 @@ def _save_output(message_id: str, data: bytes, raw_bytes: bytes | None = None) -
         if not orig.exists():
             orig.write_bytes(raw_bytes)
     return name
+
+
+def _pil_image_to_jpeg(im) -> bytes:
+    if getattr(im, "is_animated", False):
+        im.seek(0)
+    im = ImageOps.exif_transpose(im)
+    if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+        rgba = im.convert("RGBA")
+        bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+        im = Image.alpha_composite(bg, rgba).convert("RGB")
+    else:
+        im = im.convert("RGB")
+    buf = io.BytesIO()
+    im.save(buf, "JPEG", quality=95)
+    return buf.getvalue()
+
+
+def _ffmpeg_exe() -> str | None:
+    exe = shutil.which("ffmpeg")
+    if exe:
+        return exe
+    import glob as _glob
+
+    pat = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Microsoft", "WinGet",
+                       "Packages", "Gyan.FFmpeg*", "ffmpeg-*", "bin", "ffmpeg.exe")
+    hits = sorted(_glob.glob(pat))
+    return hits[-1] if hits else None
+
+
+def _decode_with_ffmpeg(raw: bytes) -> bytes | None:
+    """Pillow 讀不到時的後備：ffmpeg 解 HEIC/HEIF/AVIF 等新格式（暫存檔輸入，無 shell）。
+
+    HEIF 的 tile grid 組裝需要可 seek 的輸入，pipe:0 讀不到，故先寫暫存檔。
+    """
+    exe = _ffmpeg_exe()
+    if not exe:
+        return None
+    tmp_path = None
+    try:
+        import tempfile
+
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".img") as tf:
+            tf.write(raw)
+            tmp_path = tf.name
+        p = subprocess.run(
+            [exe, "-v", "error", "-i", tmp_path, "-frames:v", "1",
+             "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=90)
+        if p.returncode == 0 and p.stdout:
+            return _pil_image_to_jpeg(Image.open(io.BytesIO(p.stdout)))
+        _log(f"ffmpeg 解碼無輸出 rc={p.returncode} err={p.stderr[:200]!r}")
+    except Exception as e:
+        _log(f"ffmpeg 解碼失敗（{type(e).__name__}: {e}）")
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except Exception:
+                pass
+    return None
+
+
+def _normalize_photo_bytes(raw: bytes) -> bytes | None:
+    """格式無關解碼：任何照片格式 → 標準 RGB JPEG bytes，不分副檔名/格式。
+
+    處理：EXIF 方向轉正、動畫/GIF 取第一幀、透明底合成白底（截圖/浮水印 PNG）、
+    調色盤/CMYK/16-bit 灰階轉 RGB；Pillow（含 pillow-heif）讀不到時改走 ffmpeg
+    （HEIC/HEIF/AVIF）。讀不到（損壞/非照片）才回傳 None。
+    """
+    try:
+        return _pil_image_to_jpeg(Image.open(io.BytesIO(raw)))
+    except Exception as e:
+        _log(f"Pillow 解碼失敗，改走 ffmpeg 後備（{type(e).__name__}: {e}）")
+        out = _decode_with_ffmpeg(raw)
+        if out is not None:
+            return out
+        _log("照片解碼失敗（Pillow 與 ffmpeg 皆無法讀取）")
+        return None
 
 
 def undistort_bgr_from_bytes(data: bytes) -> "np.ndarray":

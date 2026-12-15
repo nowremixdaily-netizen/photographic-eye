@@ -81,6 +81,9 @@ HINT_CROP = {
 }
 HINT_FORCE_CROP = {
     "ig03": {"bottom": 18.0, "left": 12.0},   # 下裁前景＋左裁切掉左側電線桿；煙火完整保留
+    # Muse ig31-40 驗收修正：裁掉前景（模糊人群下半身/右側前景傘臂），移除會留鬼影故走裁切
+    "ig31": {"right": 25.0, "bottom": 25.0},
+    "ig36": {"right": 25.0, "bottom": 25.0},
 }
 NO_CROP = {"ig02", "ig12"}  # 河岸遠景靠裁切會把人群裁出畫面外（假清除），改全畫面偵測清除
 # ig12 夜街：qwen 判主體在畫面下方 57~89% 卻要裁掉上方 19.5%，屬不確定裁切；保守不裁，保留原構圖
@@ -114,13 +117,14 @@ MODE = {
     "ig28": "protect1",
     "ig29": "protect1",
     "ig30": "protect1",
-    # 第四批（2026-12-15）：ig31 全幅失焦人群散景不可靠移除 → crop_grade_only；
-    # 單人主體像 → protect1；ig36 雨夜人群持傘 → keep_people（密集裁決）；
+    # 第四批（2026-12-15）：單人主體像 → protect1；ig36 雨夜人群持傘原 keep_people，
+    # Muse 驗收未過（前景大傘與人群未清）→ 改 aggressive 清除/裁切；ig31 同改 aggressive 清散景人群
     # ig33/ig34/ig38/ig39 無人物街景、ig40 背景遊客 → aggressive（不設條目走預設）
+    # ig31/ig36 Muse 驗收未過：aggressive 清除實測鬼影（ig31 白色人形 ghost、ig36 右下糊片）→ 改裁切前景路線
     "ig31": "crop_grade_only",
     "ig32": "protect1",
     "ig35": "protect1",
-    "ig36": "keep_people",
+    "ig36": "crop_grade_only",
     "ig37": "protect1",
 }
 

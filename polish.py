@@ -128,15 +128,24 @@ def _soft_highlights(bgr: np.ndarray, knee: float = 0.88) -> np.ndarray:
 
 def _sky_tone(bgr: np.ndarray) -> np.ndarray:
     """天空壓色（Muse v9 #6）：近白低飽和亮部（死白天空）→ 淡藍灰帶層次。
-    只作用 V>230 且 S<45 的像素（BGR: 藍通道=0 加強、紅通道=2 微降），其餘不動。"""
+    只作用 V>230 且 S<45 的像素（BGR: 藍通道=0 加強、紅通道=2 微降），其餘不動。
+
+    陰霧天守衛（Muse ig34 驗收 2026-12-15）：近白霧氣佔畫面 >30% 時整步跳過，
+    禁止把霧天換成藍天、保留霧氣；一般情況遮罩經羽化混合，避免 JPEG 區塊邊界
+    出現矩形色塊（ig34 天空藍色塊根因：硬門檻逐像素切換＋區塊雜訊）。
+    """
     hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV).astype(np.float64)
     m = (hsv[:, :, 2] > 230) & (hsv[:, :, 1] < 45)
     if m.sum() < 200:
         return bgr
-    out = bgr.astype(np.float64)
-    out[m, 0] = np.clip(out[m, 0] * 1.07 + 4, 0, 255)   # B 藍 ↑
-    out[m, 2] = np.clip(out[m, 2] * 0.97, 0, 255)       # R 微降
-    return out.astype(np.uint8)
+    if float(m.mean()) > 0.30:
+        return bgr  # 大面積霧氣/陰天：保留霧氣，不換藍天
+    tinted = bgr.astype(np.float64)
+    tinted[m, 0] = np.clip(tinted[m, 0] * 1.07 + 4, 0, 255)   # B 藍 ↑
+    tinted[m, 2] = np.clip(tinted[m, 2] * 0.97, 0, 255)       # R 微降
+    mf = cv2.GaussianBlur(m.astype(np.float32), (0, 0), 3)[:, :, None]
+    out = bgr.astype(np.float64) * (1.0 - mf) + tinted * mf
+    return np.clip(out, 0, 255).astype(np.uint8)
 
 
 def _unsharp(bgr: np.ndarray, amount: float, radius: int = 3) -> np.ndarray:

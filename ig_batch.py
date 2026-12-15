@@ -141,8 +141,10 @@ def _cover_frac(a, b):
 # qwen 標記機率性不穩已停用；模型下載失敗只回報錯誤，不退回 qwen 標記。
 
 GDINO_MODEL_ID = "IDEA-Research/grounding-dino-tiny"
-GDINO_PROMPT = "barrier . traffic cone . guardrail . roadblock . passerby . person . car . motorcycle ."
-GDINO_THRESHOLD = 0.30
+GDINO_PROMPT = ("barrier . traffic cone . guardrail . roadblock . passerby . person . car . motorcycle . "
+                "woman in white dress behind the man . person partially occluded behind the main subject .")
+GDINO_THRESHOLD = 0.35       # box_threshold（Muse 第6項掃描選定：0.35/0.30/0.25/0.20 中最高且抓得到白裙女生的一檔）
+GDINO_TEXT_THRESHOLD = 0.25  # text_threshold（原程式未傳、沿用 transformers 預設值，現明寫）
 SAM_WEIGHTS_NAME = "sam2.1_b.pt"
 
 _gdino = None          # (processor, model, device)
@@ -153,7 +155,7 @@ _sam_error = ""
 
 def _distractor_category(desc, category=""):
     t = f"{category} {desc}".lower().strip()
-    if any(k in t for k in ("passerby", "pedestrian", "person", "路人", "行人")):
+    if any(k in t for k in ("passerby", "pedestrian", "person", "woman", "路人", "行人", "女生")):
         return "person"
     if any(k in t for k in ("motorcycle", "vehicle", "car", "truck", "bus", "bicycle",
                             "車輛", "汽車", "機車")):
@@ -214,9 +216,10 @@ def _detect_distractors_gdino(bgr):
         post = processor.post_process_grounded_object_detection
         try:
             results = post(outputs, inputs["input_ids"], threshold=GDINO_THRESHOLD,
-                           target_sizes=[(H, W)])[0]
+                           text_threshold=GDINO_TEXT_THRESHOLD, target_sizes=[(H, W)])[0]
         except TypeError:
-            results = post(outputs, threshold=GDINO_THRESHOLD, target_sizes=[(H, W)])[0]
+            results = post(outputs, threshold=GDINO_THRESHOLD,
+                           text_threshold=GDINO_TEXT_THRESHOLD, target_sizes=[(H, W)])[0]
     except Exception as e:
         print(f"[GDINO] 偵測失敗（{type(e).__name__}: {e}）")
         return []
@@ -240,7 +243,7 @@ def _detect_distractors_gdino(bgr):
     for d in dets:
         if all(_iou_pct(d["bbox_pct"], k["bbox_pct"]) <= 0.60 for k in kept):
             kept.append(d)
-    print(f"[GDINO] 偵測 {len(kept)} 個（閾值 {GDINO_THRESHOLD}）：" +
+    print(f"[GDINO] 偵測 {len(kept)} 個（box閾值 {GDINO_THRESHOLD}、text閾值 {GDINO_TEXT_THRESHOLD}）：" +
           ("；".join(f"{d['category']}:{d['desc']}({d['score']}){d['bbox_pct']}" for d in kept) or "（無）"))
     return kept
 
@@ -301,7 +304,8 @@ def _remove_distractors_gdino(bgr, protect_boxes_px=None, protect_masks=None,
     - 人物類只移除背景小人物（h<15%）或邊緣被切路人，前景大人物一律不碰（allow_persons 關閉時全跳）；
     - 與保護框重疊佔本體 >30%（人物/車輛）、>20%（錐體）或 >10%（路障/護欄）跳過；
     - 路障/護欄須貼左或右邊且為橫帶（寬 ≥ 2×高；框住畫面的交通設施才清，場景圍籬/前景欄杆不移除，與 RES_NO 精神一致）；
-    - SAM 遮罩與保護主體分割遮罩（外擴約 20px）的重疊 >30% 跳過；
+    - SAM 遮罩與保護主體分割遮罩（外擴約 20px）的重疊 >30% 跳過；偏心大人物改為先減主體遮罩（外擴40px）再膨脹，
+      膨脹以偵測框外擴 12px 為界（不擴到畫面右側建築邊緣），減後不足 25% 才跳過（第6項）；
     - SAM 分不到（空遮罩）就跳過該項，不退回矩形遮罩、不退回 qwen 標記。
     """
     H, W = bgr.shape[:2]
@@ -311,12 +315,17 @@ def _remove_distractors_gdino(bgr, protect_boxes_px=None, protect_masks=None,
         return bgr, {}, marked
     prot_px = list(protect_boxes_px or [])
     prot_masks = list(protect_masks or [])
-    # 保護主體分割遮罩聯集（外擴約 20px），供 SAM 遮罩重疊檢查
+    # 保護主體分割遮罩聯集（外擴約 20px），供 SAM 遮罩重疊檢查；
+    # 另備外擴 40px 聯集（與 remove_object_at 同級距）供偏心人物「先減主體遮罩再膨脹」（第6項）
     prot_union = None
+    prot_sub = None
     if prot_masks:
         prot_union = np.zeros((H, W), np.uint8)
+        prot_sub = np.zeros((H, W), np.uint8)
         _pad = max(5, int(W * 20.0 / 1080.0))
+        _pad40 = max(10, int(W * 40.0 / 1080.0))
         _k = np.ones((_pad * 2 + 1, _pad * 2 + 1), np.uint8)
+        _k40 = np.ones((_pad40 * 2 + 1, _pad40 * 2 + 1), np.uint8)
         for _pm in prot_masks:
             if _pm is None:
                 continue
@@ -324,6 +333,7 @@ def _remove_distractors_gdino(bgr, protect_boxes_px=None, protect_masks=None,
             if _pmk.shape[:2] != (H, W):
                 _pmk = cv2.resize(_pmk, (W, H), interpolation=cv2.INTER_NEAREST)
             prot_union = np.maximum(prot_union, cv2.dilate(_pmk, _k))
+            prot_sub = np.maximum(prot_sub, cv2.dilate(_pmk, _k40))
     label_map = {"cone": "三角錐(GDINO)", "barrier": "護欄路障(GDINO)",
                  "person": "背景路人(GDINO)", "vehicle": "車輛(GDINO)"}
     cur = bgr
@@ -394,13 +404,34 @@ def _remove_distractors_gdino(bgr, protect_boxes_px=None, protect_masks=None,
         if sam_mask is None:
             print(f"[GDINO] SAM 無有效遮罩，跳過: {obj['desc']} {box}（SAM 錯誤={_sam_error or '空遮罩'}）")
             continue
-        if prot_union is not None:
+        if offcenter_big and prot_sub is not None:
+            # 第6項：移除遮罩先減掉主體遮罩（外擴40px）再膨脹；膨脹裁切在偵測框外擴12px內，
+            # 不擴到畫面右側建築邊緣。減後不足原遮罩25%（幾乎全是主體）才跳過。
+            _sam_area = float((sam_mask > 0).sum())
+            sam_mask = sam_mask.copy()
+            sam_mask[prot_sub > 0] = 0
+            _rem = float((sam_mask > 0).sum())
+            if _rem < 0.25 * _sam_area:
+                print(f"[GDINO] 跳過（減主體遮罩後僅剩 {_rem/max(_sam_area,1):.0%}）: {obj['desc']} {box}")
+                continue
+            print(f"[GDINO] 先減主體遮罩（剩 {_rem/max(_sam_area,1):.0%}）再膨脹裁切: {obj['desc']} {box}")
+            _dk = np.ones((9, 9), np.uint8)
+            sam_mask = cv2.dilate(sam_mask, _dk)
+            _p12 = 12
+            _clip = np.zeros_like(sam_mask)
+            _clip[max(0, int(px_box[1]) - _p12):min(H, int(round(px_box[3])) + _p12),
+                  max(0, int(px_box[0]) - _p12):min(W, int(round(px_box[2])) + _p12)] = 255
+            sam_mask = np.minimum(sam_mask, _clip)
+        elif prot_union is not None:
             ov = float(((sam_mask > 0) & (prot_union > 0)).sum()) / (float((sam_mask > 0).sum()) + 1e-9)
             if ov > 0.30:
                 print(f"[GDINO] 跳過（SAM 遮罩與保護主體重疊 {ov:.0%}）: {obj['desc']} {box}")
                 continue
-        _dk = np.ones((9, 9), np.uint8)
-        sam_mask = cv2.dilate(sam_mask, _dk)
+            _dk = np.ones((9, 9), np.uint8)
+            sam_mask = cv2.dilate(sam_mask, _dk)
+        else:
+            _dk = np.ones((9, 9), np.uint8)
+            sam_mask = cv2.dilate(sam_mask, _dk)
         patched, _ = declutter.remove_object_at(
             cur, box, protect_boxes_px=prot_px, protect_masks=prot_masks, mask_px=sam_mask)
         if patched is not None:

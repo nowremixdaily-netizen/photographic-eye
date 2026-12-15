@@ -328,3 +328,40 @@ qwen 標記機率性不穩（同圖每輪清單不同）→ 改用 Grounding DIN
 - 總移除：4 路人（YOLO）＋1 背景路人（GDINO+SAM），遮罩 **9.04%**，保護區∩遮罩 **0px**、臉部∩遮罩 **0px**（精修臉部框）。目視：主體與左下圍籬完整，右側豹紋路人已清除（右緣留深色修補痕）。
 - 未清除者：主體後方女子——實測 SAM box/點提示遮罩皆與主體手臂合併（重疊 40–44%），保護機制正確擋下；硬移除會傷主體手臂，故保留並如實回報。
 - Log：`%TEMP%\opencode\ig11_confirm3.log`。
+
+
+---
+
+# 第 6 項：偵測門檻掃描（只改 box_threshold 一個變因）— 2026-12-15 Muse
+
+只驗 ig11 一張（原圖），不跑其他照片、不重跑整批。
+
+## 1) 掃描前現行門檻實際值（讀 code）
+
+- `ig_batch.py` L145（掃描前）：`GDINO_THRESHOLD = 0.30`，在 `_detect_distractors_gdino` 以 `threshold=GDINO_THRESHOLD` 傳入 `post_process_grounded_object_detection`，即 **box_threshold = 0.30**（程式明寫）。
+- **text_threshold 程式未傳**，沿用 transformers `GroundingDinoProcessor.post_process_grounded_object_detection` 簽名預設值 **0.25**（`threshold=0.25, text_threshold=0.25` 原始預設）。
+
+## 2) 四檔掃描（ig11 原圖、同一提示，只偵測不修圖）
+
+提示詞：`barrier . traffic cone . guardrail . roadblock . passerby . person . car . motorcycle . woman in white dress behind the man . person partially occluded behind the main subject .`；text_threshold 固定 0.25，僅變 box_threshold。格式 label／分數／bbox%：
+
+| box_threshold | 偵測清單 |
+|---|---|
+| 0.35（4 個） | person 0.508 [37.8,32.4,84.1,99.8]（主體）; **woman 0.580 [72.2,45.0,95.8,99.7]**; barrier 0.359 [23.8,66.6,39.7,99.7]; person 0.373 [83.3,35.8,99.9,97.5]（豹紋路人） |
+| 0.30（5 個） | 同上＋guardrail 0.334 [1.3,66.7,49.5,99.7] |
+| 0.25（9 個） | 同上＋passerby 0.299 [37.7,32.4,84.1,99.7]（主體重複框）、person 0.292 [95.6,41.7,99.9,46.0]、person 0.260 [34.7,58.2,40.0,68.6]、roadblock 0.286 [8.0,87.1,26.2,99.8] |
+| 0.20（19 個） | 同上＋多個空標籤框（0.20–0.25，如 [83.2,35.7,99.8,97.3] 0.236 等） |
+
+## 3) 選用門檻與修圖（只修 ig11）
+
+- 選定 **box_threshold = 0.35**：最高檔且抓得到白裙女生（woman 0.580，0.35–0.20 各檔同一框）；主體（person 0.508）僅在偵測清單出現，經既有前景保護（中央＋h=67%）排除於移除清單外。
+- 程式同步：`GDINO_THRESHOLD` 0.30→**0.35**；提示詞加入上述兩種寫法；`text_threshold` 明寫 `GDINO_TEXT_THRESHOLD=0.25`；標籤分類新增 `woman`→person。
+- 偏心人物遮罩依指示改順序：SAM 遮罩**先減主體遮罩（外擴40px）再膨脹**（9x9），膨脹裁切在偵測框外擴 12px 內，不擴到右側建築邊緣；減後不足原遮罩 25% 才跳過。
+- 正式跑（ig11，清理後階段 GDINO）：woman **0.570** [72.1,45.0,95.3,99.7] → 減主體遮罩後剩 34% → 已移除（SAM遮罩）；主體 person 0.536 → 前景保護跳過；barrier 0.366 → 跳過。豹紋路人於清理後階段已由 YOLO 移除（原圖掃描分數 0.373）。
+- 合計：YOLO 移除 4 位（豹紋相關）＋GDINO 移除 1 位（女子框），遮罩 **8.16%**，最大單塊 3.1%，保護區∩遮罩 **0px**、臉部∩遮罩 **0px**。
+- **新成品時間戳：`out/line_ig11_fixed.jpg` = 2026-12-15 08:56:18**（1080x1440，0.34MB）；log：`%TEMP%\opencode\ig11_item6.log`，掃描：`ig11_threshold_scan.py`。
+
+## 4) 目視如實回報（與上一輪差異）
+
+- 豹紋路人：已清除（右側深色修補痕同前輪）。
+- 白裙女生：**仍可见**——她的頭髮/裙身多數像素落在主體輪廓外擴 40px 保護帶內（先減主體遮罩時被扣除），本次實際修掉的是帶外遠側像素與右緣殘段（見 `line_ig11_mask.png` 右側白區＋主體旁黑色保護缺口）。主體手臂/臉完整、保護指標全零，但女子本體未完全消失：她直立於主體正後被部分遮擋，像素級與主體輪廓相鄰，安全移除需縮小主體外擴帶距（會衝突保護區∩遮罩=0 指標），本輪依「只改門檻一個變因」未動該規則，留待 Muse 裁示。

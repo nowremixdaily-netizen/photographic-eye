@@ -63,6 +63,21 @@ def _auto_exposure(bgr: np.ndarray, strength: float,
     return cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)
 
 
+def _lift_shadows_only(bgr: np.ndarray, strength: float, target: float = 0.34) -> np.ndarray:
+    """夜景專用（Muse 2026-12-15 維港夜景過曝修正）：只提陰影暗部，高光/燈光區不動。
+
+    先以 _auto_exposure 算全圖提亮版，再依原圖逐像素亮度混合：L>=0.45 全保留原圖，
+    L<=0.15 全用提亮版，中間平滑過渡。避免整體 gamma 拉亮把燈光/招牌高光推爆。
+    """
+    lifted = _auto_exposure(bgr, strength=strength, target=target,
+                            gamma_lo=0.75, gamma_hi=1.35)
+    lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)
+    lum = lab[:, :, 0].astype(np.float64) / 255.0
+    w = np.clip((0.45 - lum) / 0.30, 0.0, 1.0)[:, :, None]
+    return np.clip(bgr.astype(np.float64) * (1.0 - w) + lifted.astype(np.float64) * w,
+                   0, 255).astype(np.uint8)
+
+
 def _levels_stretch(bgr: np.ndarray, lo_p: float, hi_p: float) -> np.ndarray:
     out = bgr.astype(np.float64)
     for c in range(3):
@@ -216,6 +231,9 @@ def qc_brightness(jpeg_bytes: bytes,
         lum = float(lab[:, :, 0].mean()) / 255.0
         if lum >= min_lum:
             return None, lum, lum
+        # 夜景把關（2026-12-15）：平均偏暗但存在真高光（燈光/招牌/水面反光）→ 不整體拉亮，避免過曝
+        if lum < 0.25 and float((lab[:, :, 0] > 204).mean()) > 0.004:
+            return None, lum, lum
         lifted = _auto_exposure(bgr, strength=1.0, target=target,
                                 gamma_lo=0.75, gamma_hi=1.5)
         lab2 = cv2.cvtColor(lifted, cv2.COLOR_BGR2LAB)
@@ -330,12 +348,19 @@ def polish_image(image_bytes: bytes, feedback: Optional[dict] = None,
         lab_chk = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)
         lum_mean = float(lab_chk[:, :, 0].mean()) / 255.0
         if "exposure" in weak:
-            bgr = _auto_exposure(bgr, strength=st)  # 目標 0.48 全額
+            if lum_mean < 0.20:
+                bgr = _lift_shadows_only(bgr, strength=st, target=0.36)  # 夜景：只提陰影保高光
+            else:
+                bgr = _auto_exposure(bgr, strength=st)  # 目標 0.48 全額
         elif lum_mean < 0.42:
-            # 大眾風：一律提亮到現代通透感（深夜目標略低防爆噪）
-            tgt = 0.42 if lum_mean >= 0.25 else 0.40
-            bgr = _auto_exposure(bgr, strength=st, target=tgt,
-                                 gamma_lo=0.80, gamma_hi=1.45)
+            if lum_mean < 0.20:
+                # 夜景（維港夜景過曝修正 2026-12-15）：壓高光保燈光細節，不整體拉亮
+                bgr = _lift_shadows_only(bgr, strength=st, target=0.34)
+            else:
+                # 大眾風：一律提亮到現代通透感（深夜目標略低防爆噪）
+                tgt = 0.42 if lum_mean >= 0.25 else 0.40
+                bgr = _auto_exposure(bgr, strength=st, target=tgt,
+                                      gamma_lo=0.80, gamma_hi=1.45)
 
         # 3) 色階拉伸（曝光真的弱才做；夜景會被拉成灰）
         if "exposure" in weak and lum_mean < 0.12:

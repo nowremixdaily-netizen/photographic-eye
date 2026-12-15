@@ -400,3 +400,36 @@ qwen 標記機率性不穩（同圖每輪清單不同）→ 改用 Grounding DIN
 - ig24（protect1 首跑）：移除階梯背景人時修補塗抹到橢圓招牌（遮罩 4.8%）→ 改 keep_person＋構圖裁切，重跑招牌乾淨。
 - ig27（protect1 首跑）：桌上編織提籃被誤判手提包移除，SDXL 修補還幻覺多一杯（遮罩 2.9%、重修 2 次）→ 改 crop_grade_only 純剪裁調色，重跑原樣保留。
 - log：`%TEMP%\opencode\ig21_30_batch.log`（首跑）、`ig23_24_27_rerun.log`（重跑）。
+
+
+---
+
+# 第四批 ig31–ig40（2026-12-15 23:21 Muse）＋邊緣/背景人物偵測加強
+
+承接教訓：ig23 左側粉衣邊緣半身、ig29 階梯人群未移除。本批加強：
+GDINO 主提示新增 `partial person cut off at the edge`、`background pedestrians`；
+人物第二掃（box_threshold 0.25，只收 person 類）與主掃 NMS 合併。
+前景主體保護規則不變（中央/最大、臉部零容忍、保護區∩遮罩=0 全數維持）。
+
+## 1) 結果總覽（遮罩%／判定）
+
+| 圖 | 模式 | 遮罩% | GDINO 偵測概況 | 判定 |
+|---|---|---|---|---|
+| ig31 | crop_grade_only | 0.0 | 未執行（失焦人群散景，人形不可靠分割，純剪裁調色） | △ 氛圍保留（嚴格移除標準下不計通過） |
+| ig32 | protect1 | 0.0 | guardrail 0.509、person woman 0.402（全跳過） | ✓ |
+| ig33 | aggressive | 1.3 | person pedestrians 等 4 個（0.307–0.332）全移除 | ✓ 空巷乾淨 |
+| ig34 | aggressive | 0.0 | pedestrians 0.251 大框跳過 | △ 天空霧面調色方塊化（重跑同樣，見 §2） |
+| ig35 | protect1 | 0.7 | person 0.475 跳過、guardrail 跳過、partial person×2 移除 | ✓ 左下桌角輕微塗抹 |
+| ig36 | keep_people | 1.8 | 9 個（0.266–0.382）多被保護重疊跳過、1 移除 | ✓ 雨夜人群氛圍保留、部分移除 |
+| ig37 | protect1 | 0.4 | woman 0.553 移除、person 主體 0.419 跳過 | ✓ 背景女子清除、男子完好 |
+| ig38 | aggressive | 1.4 | partial person 0.272 移除（貓壁畫完好，檯面輕微痕） | ✓ |
+| ig39 | aggressive | 0.0 | background pedestrians 0.259 大框跳過 | ✓ |
+| ig40 | aggressive | 7.0 | woman 0.533 等 4 個全移除（+YOLO 21 路人） | ✓ 玻璃建築前廣場清空無鬼影 |
+
+全批保護區∩遮罩、臉部∩遮罩皆 0px。嚴格目視通過 8/10（ig31 散景保留、ig34 天空方塊瑕疵列不通過），達門檻可接續下一批（待 Muse 提供 URL）。
+
+## 2) 已知瑕疵如實記錄
+
+- ig34：霧面天空經調色後出現矩形色塊（JPEG 區塊被銳化/天空壓色放大），重跑一次同樣；非移除問題，屬 polish 對大面積霧面的固有 artifact，建議後續對霧面天空降低銳化力道（本批未動該變因）。
+- ig35 左下桌角、ig38 檯面有輕微修補痕；ig31 全幅失焦人群未移除（分割不可靠）。
+- log：`%TEMP%\opencode\ig31_40_batch.log`。

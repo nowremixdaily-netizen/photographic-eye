@@ -62,6 +62,16 @@ ITEMS = {
     "ig28": "第三批:復古店面門口針織裙女子夜間街景",
     "ig29": "第三批:霧中燈籠巷階梯人群,保留前景最大者",
     "ig30": "第三批:巷弄燈籠下男子人像,保留主體",
+    "ig31": "第四批:燈籠階梯模糊人群散景,純調色保留氛圍",
+    "ig32": "第四批:觀景台拿相機女子側面像,保留主體",
+    "ig33": "第四批:燈籠巷空階梯街景,無人物",
+    "ig34": "第四批:霧中山景屋頂,白邊相框風景",
+    "ig35": "第四批:陽台旗袍品茶女子,保留主體",
+    "ig36": "第四批:雨夜九份茶樓街景人群持傘,密集人群保護氛圍",
+    "ig37": "第四批:九份夜景男子前景側影,保留主體",
+    "ig38": "第四批:咖啡店貓咪壁畫櫥窗,無人物",
+    "ig39": "第四批:九份地名牆與里程牌,無人物",
+    "ig40": "第四批:玻璃建築博物館前遊客人群,背景人物移除",
 }
 RES_OK = ("人", "傘", "車", "行李", "背包", "推車", "垃圾桶", "錐", "摩托", "單車", "腳踏", "電線", "桿",
           "立牌", "架子", "金屬架", "輪胎", "輪子", "車牌")
@@ -104,6 +114,14 @@ MODE = {
     "ig28": "protect1",
     "ig29": "protect1",
     "ig30": "protect1",
+    # 第四批（2026-12-15）：ig31 全幅失焦人群散景不可靠移除 → crop_grade_only；
+    # 單人主體像 → protect1；ig36 雨夜人群持傘 → keep_people（密集裁決）；
+    # ig33/ig34/ig38/ig39 無人物街景、ig40 背景遊客 → aggressive（不設條目走預設）
+    "ig31": "crop_grade_only",
+    "ig32": "protect1",
+    "ig35": "protect1",
+    "ig36": "keep_people",
+    "ig37": "protect1",
 }
 
 
@@ -166,7 +184,13 @@ def _cover_frac(a, b):
 
 GDINO_MODEL_ID = "IDEA-Research/grounding-dino-tiny"
 GDINO_PROMPT = ("barrier . traffic cone . guardrail . roadblock . passerby . person . car . motorcycle . "
-                "woman in white dress behind the man . person partially occluded behind the main subject .")
+                "woman in white dress behind the man . person partially occluded behind the main subject . "
+                "partial person cut off at the edge . background pedestrians .")
+# 第6項後加強（Muse ig31-40）：人物專掃第二遍（box 0.25，只收 person 類，避免低門檻誤傷其他類）
+GDINO_PERSON_PROMPT = ("passerby . person . woman . man . background pedestrians . "
+                       "partial person cut off at the edge . person partially occluded behind the main subject . "
+                       "person walking away .")
+GDINO_PERSON_THRESHOLD = 0.25
 GDINO_THRESHOLD = 0.35       # box_threshold（Muse 第6項掃描選定：0.35/0.30/0.25/0.20 中最高且抓得到白裙女生的一檔）
 GDINO_TEXT_THRESHOLD = 0.25  # text_threshold（原程式未傳、沿用 transformers 預設值，現明寫）
 SAM_WEIGHTS_NAME = "sam2.1_b.pt"
@@ -232,35 +256,48 @@ def _detect_distractors_gdino(bgr):
     import torch
     H, W = bgr.shape[:2]
     pil = Image.fromarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
-    try:
-        inputs = processor(images=pil, text=GDINO_PROMPT, return_tensors="pt")
+
+    def _run(prompt, box_thr):
+        inputs = processor(images=pil, text=prompt, return_tensors="pt")
         inputs = {k: (v.to(device) if hasattr(v, "to") else v) for k, v in inputs.items()}
         with torch.no_grad():
             outputs = model(**inputs)
         post = processor.post_process_grounded_object_detection
         try:
-            results = post(outputs, inputs["input_ids"], threshold=GDINO_THRESHOLD,
-                           text_threshold=GDINO_TEXT_THRESHOLD, target_sizes=[(H, W)])[0]
+            return post(outputs, inputs["input_ids"], threshold=box_thr,
+                        text_threshold=GDINO_TEXT_THRESHOLD, target_sizes=[(H, W)])[0]
         except TypeError:
-            results = post(outputs, threshold=GDINO_THRESHOLD,
-                           text_threshold=GDINO_TEXT_THRESHOLD, target_sizes=[(H, W)])[0]
+            return post(outputs, threshold=box_thr,
+                        text_threshold=GDINO_TEXT_THRESHOLD, target_sizes=[(H, W)])[0]
+
+    def _to_dets(results):
+        labels = results.get("text_labels") or results.get("labels") or []
+        out = []
+        for score, label, box in zip(results.get("scores", []), labels, results.get("boxes", [])):
+            lab = str(label).strip()
+            category = _distractor_category(lab)
+            if not category:
+                continue  # 空標籤/非指定類別忽略
+            x1, y1, x2, y2 = [float(v) for v in box.tolist()]
+            pct = [max(0.0, min(100.0, x1 / W * 100.0)), max(0.0, min(100.0, y1 / H * 100.0)),
+                   max(0.0, min(100.0, x2 / W * 100.0)), max(0.0, min(100.0, y2 / H * 100.0))]
+            if pct[2] - pct[0] < 0.5 or pct[3] - pct[1] < 0.5:
+                continue
+            out.append({"desc": lab, "category": category,
+                        "bbox_pct": [round(v, 1) for v in pct], "score": round(float(score), 3)})
+        return out
+
+    try:
+        dets = _to_dets(_run(GDINO_PROMPT, GDINO_THRESHOLD))
     except Exception as e:
         print(f"[GDINO] 偵測失敗（{type(e).__name__}: {e}）")
         return []
-    labels = results.get("text_labels") or results.get("labels") or []
-    dets = []
-    for score, label, box in zip(results.get("scores", []), labels, results.get("boxes", [])):
-        lab = str(label).strip()
-        category = _distractor_category(lab)
-        if not category:
-            continue  # 空標籤/非指定類別忽略
-        x1, y1, x2, y2 = [float(v) for v in box.tolist()]
-        pct = [max(0.0, min(100.0, x1 / W * 100.0)), max(0.0, min(100.0, y1 / H * 100.0)),
-               max(0.0, min(100.0, x2 / W * 100.0)), max(0.0, min(100.0, y2 / H * 100.0))]
-        if pct[2] - pct[0] < 0.5 or pct[3] - pct[1] < 0.5:
-            continue
-        dets.append({"desc": lab, "category": category,
-                     "bbox_pct": [round(v, 1) for v in pct], "score": round(float(score), 3)})
+    # 人物第二掃（ig31-40 加強邊緣/背景人物）：只收 person 類，之後與主掃一起 NMS
+    try:
+        dets += [d for d in _to_dets(_run(GDINO_PERSON_PROMPT, GDINO_PERSON_THRESHOLD))
+                 if d["category"] == "person"]
+    except Exception as e:
+        print(f"[GDINO] 人物第二掃失敗（{type(e).__name__}: {e}），沿用主掃結果")
     # NMS：同類/異名重複框（如 person+passerby 同一框、barrier+guardrail 同一框）只留最高分
     dets.sort(key=lambda d: -d["score"])
     kept = []

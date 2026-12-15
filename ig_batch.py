@@ -102,6 +102,16 @@ ITEMS = {
     "ig68": "第七批:俯視白色拉力小車,保護主體車",
     "ig69": "第七批:兩台紅座墊速克達並排,純調色保雙車",
     "ig70": "第七批:路邊攤販男子與機車蒸籠車,純調色保全員",
+    "ig71": "第八批:夜市雙人主體（黃衣少年與黑夾克男）,邊緣路人移除",
+    "ig72": "第八批:黑白階梯情侶側影,保留雙主體",
+    "ig73": "第八批:公園長椅背影女子,保留主體",
+    "ig74": "第八批:三格拼貼人像（同人三格）,禁裁純調色",
+    "ig75": "第八批:黃色工業建築與路標天空,無人物",
+    "ig76": "第八批:黑白街頭演奏場景,前景男子主體",
+    "ig77": "第八批:夕陽粉雲街道剪影,無前景人物",
+    "ig78": "第八批:紅白雨棚咖啡店街景人群,保留坐姿者",
+    "ig79": "第八批:鐵皮圍牆長椅三人,保留坐姿者",
+    "ig80": "第八批:夜間電車站排隊人群,保留氛圍",
 }
 RES_OK = ("人", "傘", "車", "行李", "背包", "推車", "垃圾桶", "錐", "摩托", "單車", "腳踏", "電線", "桿",
           "立牌", "架子", "金屬架", "輪胎", "輪子", "車牌")
@@ -117,8 +127,9 @@ HINT_FORCE_CROP = {
     "ig44": {"left": 25.0},   # 左緣半身路人移除留鬼影 → 整段裁出（Muse 驗收修正）
     "ig56": {"bottom": 25.0},  # 天橋下前景人群裁掉下半（移除留塗抹鬼影）
     "ig63": {"right": 20.0},   # 路口三角錐與黃色路障裁出畫面（protect_car1 分片誤刪主體，改裁切）
+    "ig71": {"left": 25.0, "right": 20.0},  # 夜市雙主體：左右邊緣路人移除留鬼影 → 裁掉兩側邊緣（主體雙人保留）
 }
-NO_CROP = {"ig02", "ig12", "ig48", "ig59"}  # 河岸遠景靠裁切會把人群裁出畫面外（假清除），改全畫面偵測清除；ig48 玻璃塗鴉特寫禁裁（右裁會切到文字）；ig59 長椅三人禁裁（左裁會切到左側長者）
+NO_CROP = {"ig02", "ig12", "ig48", "ig59", "ig74", "ig79"}  # 河岸遠景靠裁切會把人群裁出畫面外（假清除），改全畫面偵測清除；ig48 玻璃塗鴉特寫禁裁（右裁會切到文字）；ig59 長椅三人禁裁（左裁會切到左側長者）
 # ig12 夜街：qwen 判主體在畫面下方 57~89% 卻要裁掉上方 19.5%，屬不確定裁切；保守不裁，保留原構圖
 KEEP_LARGE_VEHICLES = {"ig13"}  # 捷運站：列車常被誤判成公車，保留大型車輛避免拆掉站體
 MODE = {
@@ -191,6 +202,17 @@ MODE = {
     "ig68": "protect_car1",
     "ig69": "crop_grade_only",
     "ig70": "crop_grade_only",
+    # 第八批（2026-12-15）：夜市雙主體 protect2；黑白情侶/長椅背影/街頭演奏 protect1；
+    # 拼貼三格 ig74 crop_grade_only＋NO_CROP 禁裁；人群街景 keep_people；其餘 aggressive
+    # ig71/76/79/80 首跑移除留鬼影或保護區∩非零（37-39px）→ 改 crop_grade_only 保全員+LUT
+    "ig71": "crop_grade_only",
+    "ig72": "protect1",
+    "ig73": "protect1",
+    "ig74": "crop_grade_only",
+    "ig76": "crop_grade_only",
+    "ig78": "keep_people",
+    "ig79": "crop_grade_only",
+    "ig80": "crop_grade_only",
 }
 
 
@@ -1345,6 +1367,11 @@ def run_one(tag: str) -> dict:
         except Exception as e:
             print(f"[提亮] 跳過: {e}")
 
+    # Muse ig71-80：場景 LUT（自動選檔、70% 混合原圖、膚色保護）
+    polished, _lut_name = polish.apply_scene_lut(polished)
+    rep["lut"] = _lut_name
+    print(f"[LUT] 選用 {_lut_name}（強度70%混合、膚色保護）")
+
     rep["removed"] = labels
     rep["repairs"] = int(getattr(declutter, "ghost_repairs", 0)) + residue_n + ghost_extra
 
@@ -1442,6 +1469,7 @@ def run_one(tag: str) -> dict:
         f"保護區∩遮罩={rep.get('prot_overlap', 0)}px 臉部∩遮罩={rep.get('face_overlap', 0)}px\n"
         f"密集人群: {'是（只修前景大路人、遠處保留氛圍，預估遮罩 ' + format(rep.get('dense_ratio', 0.0) * 100, '.1f') + '%）' if rep.get('dense') else '否'}\n"
         f"GDINO偵測清單: {rep.get('gdino_detected') or '（未執行）'}｜GDINO+SAM移除: {rep.get('gdino_removed') or {}}｜模型錯誤: {rep.get('gdino_error') or '無'}\n"
+        f"LUT: {rep.get('lut') or '未套用'}（強度70%混合、膚色保護）\n"
         f"移除: {rem_txt}\n"
         f"重修次數（鬼影+殘留）: {rep['repairs']}\n"
         f"自檢結果: {'通過' if _self_pass else '未通過（修後仍有偵測）'}\n"

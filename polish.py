@@ -255,6 +255,70 @@ def qc_brightness(jpeg_bytes: bytes,
         return None, -1.0, -1.0
 
 
+# ---------------------------------------------------------------- 場景 LUT（Muse ig71-80）
+# 依場景自動選檔：夜景通透（平均亮度<0.20）/ 日光暖陽（暖色偏重）/ 陰天清新（其餘）。
+# LUT 以參數化曲線實作（每通道 gamma＋暗部提升＋高光柔肩），強度 60–80% 與原圖混合避免過飽和，
+# 膚色區域混合再降（膚色保護）；黑白圖（平均飽和<10）改中性亮度曲線保留黑白。
+_LUT_PRESETS = {
+    "日光暖陽": {"gamma_bgr": (1.08, 0.97, 0.92), "lift": 0.0, "sat": 1.12},
+    "夜景通透": {"gamma_bgr": (0.96, 1.00, 1.00), "lift": 0.06, "sat": 1.05},
+    "陰天清新": {"gamma_bgr": (0.94, 1.00, 1.02), "lift": 0.02, "sat": 0.92},
+}
+
+
+def _lut_curve(x: np.ndarray, gamma: float, lift: float) -> np.ndarray:
+    y = np.power(np.clip(x, 0.0, 1.0), gamma)
+    if lift > 0:
+        y = y + lift * (1.0 - y) ** 2
+    knee = 0.85
+    y = np.where(y > knee, knee + (y - knee) * 0.55, y)
+    return np.clip(y, 0.0, 1.0)
+
+
+def apply_scene_lut(image_bytes: bytes, strength: float = 0.7) -> tuple[bytes, str]:
+    """依場景選 LUT 混合原圖，回傳 (JPEG bytes, LUT 名稱)。失敗回原圖與「未套用」。"""
+    try:
+        bgr = _load_bgr(image_bytes)
+    except Exception:
+        import traceback
+        traceback.print_exc()
+        return image_bytes, "未套用(讀取失敗)"
+    try:
+        lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)
+        lum = float(lab[:, :, 0].mean()) / 255.0
+        means = bgr.reshape(-1, 3).mean(axis=0)  # B G R
+        warm = float(means[2] - means[0])
+        hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+        sat_mean = float(hsv[:, :, 1].mean())
+        if lum < 0.20:
+            name = "夜景通透"
+        elif warm > 18:
+            name = "日光暖陽"
+        else:
+            name = "陰天清新"
+        preset = _LUT_PRESETS[name]
+        x = bgr.astype(np.float64) / 255.0
+        graded = np.empty_like(x)
+        neutral = sat_mean < 10.0  # 黑白圖：所有通道同曲線，不引入色偏
+        for c in range(3):
+            g = preset["gamma_bgr"][1] if neutral else preset["gamma_bgr"][c]
+            graded[:, :, c] = _lut_curve(x[:, :, c], g, preset["lift"])
+        if not neutral and preset["sat"] != 1.0:
+            gray = graded.mean(axis=2, keepdims=True)
+            graded = np.clip(gray + (graded - gray) * preset["sat"], 0.0, 1.0)
+        skin = cv2.GaussianBlur(_skin_mask(bgr).astype(np.float32), (0, 0), 2)[:, :, None]
+        w = float(np.clip(strength, 0.0, 1.0)) * (1.0 - 0.65 * skin)
+        out = np.clip(x * (1.0 - w) + graded * w, 0.0, 1.0) * 255.0
+        ok, buf = cv2.imencode(".jpg", out.astype(np.uint8), [cv2.IMWRITE_JPEG_QUALITY, 92])
+        if not ok:
+            return image_bytes, "未套用(編碼失敗)"
+        return buf.tobytes(), (name + "(黑白中性)" if neutral else name)
+    except Exception:
+        import traceback
+        traceback.print_exc()
+        return image_bytes, "未套用(套用失敗)"
+
+
 # ---------------------------------------------------------------- B5 AI 超解析
 _TOOLS_DIR = Path(__file__).resolve().parent / "tools"
 _SR_EXE = _TOOLS_DIR / "realesrgan-ncnn-vulkan.exe"

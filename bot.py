@@ -311,7 +311,8 @@ def _process_photo_inner(user_id: str, message_id: str) -> dict:
         s0 = scoring.analyze_photo(raw, model=MODEL)
     _log(f"原圖分析: {s0}")
     if s0 is None:
-        # 評分服務掛了仍然「無條件修圖」；調色再失敗也保底輸出原圖，不要整張回失敗
+        # 評分服務掛了仍然「無條件修圖」；調色再失敗也保底輸出原圖，不要整張回失敗（出口A，Muse 第6項查因）
+        _log("[出口A] scoring.analyze_photo 回傳 None，改走保底輸出（polish 或原圖）")
         fixed = polish.polish_image(raw, strength=2) or raw
         name = _save_output(message_id, fixed, raw_bytes=raw)
         return {"failed": None,
@@ -510,11 +511,13 @@ def _process_photo_inner(user_id: str, message_id: str) -> dict:
     # 5) B5：需要時先跑 Real-ESRGAN 修復（模糊/噪點/低畫質）
     if s0.get("sharpness", 100) < 55 or s0.get("noise", 100) < 45:
         _log("觸發 AI 超解析修復（sharpness/noise 偏低）…")
-        sr = polish.sr_restore(raw)
+        # 用 work_raw（已裁切/去雜物後）而非 raw，避免超解析成功時把前面成果覆蓋掉（Muse 第6項查因）
+        _pre_sr_len = len(work_raw)
+        sr = polish.sr_restore(work_raw)
         if sr:
             work_raw = sr
             sr_used = True
-            _log(f"超解析完成（{len(raw)} → {len(sr)} bytes）")
+            _log(f"超解析完成（{_pre_sr_len} → {len(sr)} bytes）")
         else:
             _log("超解析失敗或無執行檔，跳過")
 
@@ -525,7 +528,7 @@ def _process_photo_inner(user_id: str, message_id: str) -> dict:
     base = polish.polish_image(work_raw, feedback=s0, strength=2)
     if base is None:
         # 調色步驟異常時保底輸出目前的圖（剪裁/去雜物成果），不要整張回失敗（維港夜景事件 2026-12-15）
-        _log("⚠ polish_image 回傳 None，保底以目前圖繼續輸出")
+        _log("[出口B] polish_image(work_raw) 回傳 None，保底以目前圖繼續輸出（Muse 第6項查因）")
         base = work_raw
 
     best_bytes, best_s1, best_style, best_cand = None, None, "", -1

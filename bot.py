@@ -311,14 +311,12 @@ def _process_photo_inner(user_id: str, message_id: str) -> dict:
         s0 = scoring.analyze_photo(raw, model=MODEL)
     _log(f"原圖分析: {s0}")
     if s0 is None:
-        # 評分服務掛了仍然「無條件修圖」
-        fixed = polish.polish_image(raw, strength=2)
-        if fixed:
-            name = _save_output(message_id, fixed, raw_bytes=raw)
-            return {"failed": None,
-                    "line": "評分服務暫時不線上，但攝影眼仍先把照片修好了 👀✨",
-                    "image_url": f"{public_base_url()}/files/{name}"}
-        return {"failed": "這張圖我處理不了，可能是檔案損壞或傳輸不完整。換一張照片再傳一次好嗎？"}
+        # 評分服務掛了仍然「無條件修圖」；調色再失敗也保底輸出原圖，不要整張回失敗
+        fixed = polish.polish_image(raw, strength=2) or raw
+        name = _save_output(message_id, fixed, raw_bytes=raw)
+        return {"failed": None,
+                "line": "評分服務暫時不線上，但攝影眼仍先把照片修好了 👀✨",
+                "image_url": f"{public_base_url()}/files/{name}"}
 
     # 2) 場景判定：主體是什麼、有沒有雜物/廣角失真
     _log("場景判定中（主體/雜物/失真）…")
@@ -526,7 +524,9 @@ def _process_photo_inner(user_id: str, message_id: str) -> dict:
     # 3) B4：三風格競賽 — 一律輸出最佳修圖版（原圖不參賽；分數低於原圖仍輸出）
     base = polish.polish_image(work_raw, feedback=s0, strength=2)
     if base is None:
-        return {"failed": "這張圖我處理不了，可能是檔案損壞或傳輸不完整。換一張照片再傳一次好嗎？"}
+        # 調色步驟異常時保底輸出目前的圖（剪裁/去雜物成果），不要整張回失敗（維港夜景事件 2026-12-15）
+        _log("⚠ polish_image 回傳 None，保底以目前圖繼續輸出")
+        base = work_raw
 
     best_bytes, best_s1, best_style, best_cand = None, None, "", -1
     best_polished = -1  # 修圖版最高分

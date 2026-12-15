@@ -114,7 +114,7 @@ def _soft_highlights(bgr: np.ndarray, knee: float = 0.88) -> np.ndarray:
 def _sky_tone(bgr: np.ndarray) -> np.ndarray:
     """天空壓色（Muse v9 #6）：近白低飽和亮部（死白天空）→ 淡藍灰帶層次。
     只作用 V>230 且 S<45 的像素（BGR: 藍通道=0 加強、紅通道=2 微降），其餘不動。"""
-    hsv = cv2.cvtColor(bgr, cv2.COLOR_HSV).astype(np.float64)
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV).astype(np.float64)
     m = (hsv[:, :, 2] > 230) & (hsv[:, :, 1] < 45)
     if m.sum() < 200:
         return bgr
@@ -283,6 +283,8 @@ def polish_image(image_bytes: bytes, feedback: Optional[dict] = None,
     try:
         bgr = _load_bgr(image_bytes)
     except Exception:
+        import traceback
+        traceback.print_exc()
         return None
 
     st = min(1.5, max(0.6, strength / 2.0))  # 1→0.5, 2→1.0, 3→1.5
@@ -378,4 +380,6 @@ def polish_image(image_bytes: bytes, feedback: Optional[dict] = None,
             return None
         return buf.tobytes()
     except Exception:
+        import traceback
+        traceback.print_exc()
         return None

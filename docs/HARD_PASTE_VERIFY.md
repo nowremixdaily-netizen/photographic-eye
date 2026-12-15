@@ -461,3 +461,26 @@ Muse 驗收 ig31–40 為 7/10（通過 32,33,35,37,38,39,40），失敗三張�
 
 - 加上原通過 7 張（32,33,35,37,38,39,40），本輪修復 ig34、ig36 兩張 → **9/10**，達 ≥8 接續門檻（下一批 URL 待 Muse 提供）。
 - 三張成品時間：`out/line_ig31_fixed.jpg`、`out/line_ig34_fixed.jpg`、`out/line_ig36_fixed.jpg`（本輪重跑覆寫）。
+
+
+---
+
+# 第五批 ig41–ig50（2026-12-15 23:38 Muse）＋邊緣/背景偵測加強
+
+偵測加強：GDINO 主提示新增邊緣半身/背景行人寫法；人物第二掃（box 0.25，只收 person）與主掃 NMS 合併。
+
+| 圖 | 模式 | 遮罩% | GDINO 偵測概況 | 判定 |
+|---|---|---|---|---|
+| ig41 | aggressive | 1.0 | traffic cone 0.506 移除 | ✓ 三角錐清除、老街完整 |
+| ig42 | protect1 | 0.2 | 主體 0.519 跳過、櫥窗內人群 0.417/0.400（保護跳過） | ✓ 主體完整（玻璃內人群保留） |
+| ig43 | keep_people | 0.2 | woman 0.610 等全跳過 | ✓ 餐廳用餐氛圍保留 |
+| ig44 | crop_grade_only* | 0.0（左裁25%） | —（首跑 protect1 留半透明鬼影→改裁切） | ✓ 左緣女子裁出畫面、無鬼影 |
+| ig45 | aggressive | 1.1 | background pedestrians 0.514 等 5 個移除 | ✓ 遠處行人清除 |
+| ig46 | aggressive | 1.2 | barrier guardrail 0.388 跳過（面積） | ✓ 紅卡片完好、豬凳清除 |
+| ig47 | crop_grade_only | 0.0（上裁10.1%） | — | ✓ 阿嬤人像與文字圖卡完整 |
+| ig48 | crop_grade_only*（NO_CROP） | 0.0 | —（首跑右裁25%切到文字→禁裁重跑） | ✓ 貓塗鴉與全文完整 |
+| ig49 | aggressive | 3.1 | car 0.372 移除（託特包印花車） | ✓ 包身完整 |
+| ig50 | aggressive | 0.0 | background pedestrians 0.326 大框跳過 | ✓ 海報完整 |
+
+全批保護區∩遮罩、臉部∩遮罩皆 0px。目視通過 10/10（ig44 鬼影、ig48 切字兩張已針對性修正重跑）。
+log：`%TEMP%\opencode\ig41_50_batch.log`、`ig44_48_rerun.log`。

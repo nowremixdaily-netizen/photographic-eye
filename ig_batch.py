@@ -146,6 +146,10 @@ HINT_FORCE_CROP = {
     "ig36": {"right": 25.0, "bottom": 25.0},
     "ig56": {"bottom": 25.0},  # 天橋下前景人群裁掉下半（移除留塗抹鬼影）
     "ig63": {"right": 20.0},   # 路口三角錐與黃色路障裁出畫面（protect_car1 分片誤刪主體，改裁切）
+    "ig91": {"bottom": 25.0},  # 夜市前景人群裁掉前排（分區移除鬼影累積，改裁切）
+    "ig92": {"bottom": 25.0},  # 牌樓下舉機人群裁掉前排
+    "ig95": {"bottom": 25.0},  # 鹿港老街人潮裁掉前景頭海前排
+    "ig96": {"bottom": 25.0},  # 東京巨蛋前散場人群裁掉前景排（批次移除留橫向鬼影帶）
     "ig85": {"left": 20.0},   # 左緣半身路人移除留鬼影 → 裁出畫面（主體老人手機不動）
     "ig71": {"left": 25.0, "right": 20.0},  # 夜市雙主體：左右邊緣路人移除留鬼影 → 裁掉兩側邊緣（主體雙人保留）
 }
@@ -246,16 +250,19 @@ MODE = {
     "ig90": "crop_grade_only",
     # 第十批密集人群專攻（Muse 2026-12-16）：分區逐個移除策略（見 _collect 密集分支）；
     # ig97 拖影光軌不可分區移除 → crop_grade_only；ig98 前景女子 protect1、ig100 駐唱雙人 protect2
-    "ig91": "keep_people",
-    "ig92": "keep_people",
-    "ig93": "keep_people",
-    "ig94": "keep_people",
-    "ig95": "keep_people",
-    "ig96": "keep_people",
+    # 分區逐人移除實測鬼影累積（每人一塊<8% 但連續覆蓋鄰人像素越抹越糊）→ 改裁切人群區/批次聯集：
+    # 可裁的人群帶（91/92/95）crop_grade_only＋底部強制裁切；93/96 試 aggressive 批次聯集移除；
+    # 94/98/99/100 純調色保全員（移除必留鬼影，完整優於清除）
+    "ig91": "crop_grade_only",
+    "ig92": "crop_grade_only",
+    "ig93": "crop_grade_only",
+    "ig94": "crop_grade_only",
+    "ig96": "crop_grade_only",
+    "ig95": "crop_grade_only",
     "ig97": "crop_grade_only",
-    "ig98": "protect1",
-    "ig99": "keep_people",
-    "ig100": "protect2",
+    "ig98": "crop_grade_only",
+    "ig99": "crop_grade_only",
+    "ig100": "crop_grade_only",
 }
 
 

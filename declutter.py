@@ -755,26 +755,13 @@ def _inpaint_region(bgr: np.ndarray, mask: np.ndarray,
                     blur = cv2.GaussianBlur(bgr, (0, 0), 1.2)
                     hf = bgr.astype(np.float32) - blur.astype(np.float32)
                     sigma = float(hf[ring].std())
-                    sigma = min(max(sigma, 0.0), 12.0)
+                    sigma = min(max(sigma, 0.0), 6.0)
                     if sigma >= 0.8:
                         rng = np.random.default_rng(42)
                         noise = rng.normal(0.0, sigma, merged.shape).astype(np.float32)
                         merged = np.clip(merged.astype(np.float32) + noise * alpha * m_bin[:, :, None],
                                          0, 255).astype(np.uint8)
-                # 亮度場抹平（2026-12-16「修復太差」主因）：修補區若保留原人形低頻明暗，
-                # 深色室內/陰影場景會浮出半透明人影。把修補區 LAB L 的低頻換成遮罩外圍
-                # 插值出的背景亮度場（inpaint L 再低通），只保留修補紋理高頻，人形明暗輪廓消失。
-                try:
-                    _lab = cv2.cvtColor(merged, cv2.COLOR_BGR2LAB)
-                    _Lf = _lab[:, :, 0].astype(np.float32)
-                    _field = cv2.inpaint(_lab[:, :, 0], (m_bin * 255).astype(np.uint8),
-                                         6, cv2.INPAINT_TELEA).astype(np.float32)
-                    _low_patch = cv2.GaussianBlur(_Lf, (0, 0), 18)
-                    _field_low = cv2.GaussianBlur(_field, (0, 0), 18)
-                    _lab[:, :, 0] = np.clip(_field_low + (_Lf - _low_patch) * 0.8, 0, 255).astype(np.uint8)
-                    merged = cv2.cvtColor(_lab, cv2.COLOR_LAB2BGR)
-                except Exception as _le:
-                    _dlog(f"貼回亮度場抹平跳過: {_le}")
+                # 註（2026-12-16 用戶回報整張變模糊）：曾試 LAB L 低頻場置換抹人影，實測把修補區壓平霧化、整體更糟，已退回；只留羽化＋適量噪點。
                 blended = bgr.astype(np.float32) * (1.0 - alpha) + merged.astype(np.float32) * alpha
                 merged = merged.copy()
                 merged[m_bin > 0] = blended[m_bin > 0].astype(np.uint8)

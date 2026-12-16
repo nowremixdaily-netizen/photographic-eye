@@ -260,9 +260,10 @@ def qc_brightness(jpeg_bytes: bytes,
 # LUT 以參數化曲線實作（每通道 gamma＋暗部提升＋高光柔肩），強度 60–80% 與原圖混合避免過飽和，
 # 膚色區域混合再降（膚色保護）；黑白圖（平均飽和<10）改中性亮度曲線保留黑白。
 _LUT_PRESETS = {
-    "日光暖陽": {"gamma_bgr": (1.08, 0.97, 0.92), "lift": 0.0, "sat": 1.12},
-    "夜景通透": {"gamma_bgr": (0.96, 1.00, 1.00), "lift": 0.06, "sat": 1.05},
-    "陰天清新": {"gamma_bgr": (0.94, 1.00, 1.02), "lift": 0.02, "sat": 0.92},
+    # ig81-90 加強版（Muse：上批太保守看不出差異）：曲線對比加深、飽和幅度拉大，仍以混合強度控管不過飽和
+    "日光暖陽": {"gamma_bgr": (1.12, 0.96, 0.88), "lift": 0.01, "sat": 1.22},
+    "夜景通透": {"gamma_bgr": (0.92, 1.00, 1.02), "lift": 0.08, "sat": 1.15},
+    "陰天清新": {"gamma_bgr": (0.90, 1.00, 1.05), "lift": 0.02, "sat": 0.88},
 }
 
 
@@ -275,8 +276,8 @@ def _lut_curve(x: np.ndarray, gamma: float, lift: float) -> np.ndarray:
     return np.clip(y, 0.0, 1.0)
 
 
-def apply_scene_lut(image_bytes: bytes, strength: float = 0.7) -> tuple[bytes, str]:
-    """依場景選 LUT 混合原圖，回傳 (JPEG bytes, LUT 名稱)。失敗回原圖與「未套用」。"""
+def apply_scene_lut(image_bytes: bytes, strength: float = 0.8) -> tuple[bytes, str]:
+    """依場景選 LUT 混合原圖，回傳 (JPEG bytes, LUT 名稱@強度%)。失敗回原圖與「未套用」。"""
     try:
         bgr = _load_bgr(image_bytes)
     except Exception:
@@ -290,7 +291,8 @@ def apply_scene_lut(image_bytes: bytes, strength: float = 0.7) -> tuple[bytes, s
         warm = float(means[2] - means[0])
         hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
         sat_mean = float(hsv[:, :, 1].mean())
-        if lum < 0.20:
+        dark_frac = float((lab[:, :, 0] < 38).mean())  # L<0.15 的暗像素佔比（夜景招牌亮、均值被拉高時的判準）
+        if lum < 0.20 or (lum < 0.30 and dark_frac > 0.35):
             name = "夜景通透"
         elif warm > 18:
             name = "日光暖陽"
@@ -312,7 +314,7 @@ def apply_scene_lut(image_bytes: bytes, strength: float = 0.7) -> tuple[bytes, s
         ok, buf = cv2.imencode(".jpg", out.astype(np.uint8), [cv2.IMWRITE_JPEG_QUALITY, 92])
         if not ok:
             return image_bytes, "未套用(編碼失敗)"
-        return buf.tobytes(), (name + "(黑白中性)" if neutral else name)
+        return buf.tobytes(), (name + "(黑白中性)" if neutral else name) + f"@{int(round(float(np.clip(strength, 0.0, 1.0)) * 100))}%"
     except Exception:
         import traceback
         traceback.print_exc()

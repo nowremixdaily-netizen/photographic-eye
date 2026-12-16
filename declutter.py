@@ -1377,7 +1377,19 @@ def remove_object_at(bgr: np.ndarray, bbox_pct: list[float],
         if int((mk > 0).sum()) < 30:
             last_error = "目標分割遮罩為空"
             return None, []
-        mask = cv2.dilate(mk, np.ones((5, 5), np.uint8))
+        # 修復品質（2026-12-16 用戶回報「人有移除但修復太差」）：舊法只膨脹 2px，邊緣殘影與腳下影子
+        # 留在遮罩外形成半透明鬼影。改：膨脹至 1080 基準約 15px（半徑7）＋向下延伸約 4% 高度吃掉腳影；
+        # 主體/臉部保護照舊在後方扣除段執行，不會擴進保護區。
+        _dk = max(5, int(w * 15.0 / 1080.0) | 1)
+        mask = cv2.dilate(mk, np.ones((_dk, _dk), np.uint8))
+        _ys, _xs = np.where(mk > 0)
+        if _ys.size:
+            _mh = int(_ys.max() - _ys.min() + 1)
+            _dy = min(48, int(_mh * 0.04))
+            if _dy > 0:
+                _shifted = np.zeros_like(mask)
+                _shifted[_dy:, :] = mask[:-_dy, :]
+                mask = np.maximum(mask, _shifted)
     else:
         exp = _expand_box_ground(box, bgr.shape, down=down, side=0.03, up=0.03)
         mask = _mask_union_rects(bgr.shape, [exp])
@@ -1444,6 +1456,12 @@ def remove_object_at(bgr: np.ndarray, bbox_pct: list[float],
     if _diff_in_mask(bgr, out, mask) < DIFF_GUARD_MIN:
         last_error = "差異檢查失敗（修復沒作用）"
         return None, []
+    # 鬼影自檢重修（2026-12-16）：remove_object_at 以前直接交貨，半透明殘影/再偵測到人/糊塊都沒被抓；
+    # 補上與 declutter() 相同的 _ghost_repair（相似度過高/區內再偵測/過糊 → 擴大遮罩換備援後端重修）。
+    try:
+        out = _ghost_repair(bgr, out, mask, backend=backend, protect_masks=protect_masks)
+    except Exception as _ge:
+        _dlog(f"鬼影自檢異常（保留原修復）: {_ge}")
     last_masks.append(mask)
     return out, box
 

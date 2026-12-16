@@ -112,6 +112,26 @@ ITEMS = {
     "ig78": "第八批:紅白雨棚咖啡店街景人群,保留坐姿者",
     "ig79": "第八批:鐵皮圍牆長椅三人,保留坐姿者",
     "ig80": "第八批:夜間電車站排隊人群,保留氛圍",
+    "ig81": "第九批:日光花園白T恤男子自拍,保留主體",
+    "ig82": "第九批:頂樓泳池躺椅藍巾男子,保留主體",
+    "ig83": "第九批:室內襪子與椅凳特寫,純調色保構圖",
+    "ig84": "第九批:上海街頭金髮女子行走,保留主體",
+    "ig85": "第九批:街口舉手機老人側影,保留主體",
+    "ig86": "第九批:綠網鷹架巷道騎士背影,背景人物移除",
+    "ig87": "第九批:俯視的士與行人過街,保護主體車",
+    "ig88": "第九批:手持鼓勵字條特寫,純調色保文字",
+    "ig89": "第九批:黃昏街角白髮老人背影,保留主體",
+    "ig90": "第九批:鏡中自拍男子與紅色塗鴉,純調色保設計",
+    "ig91": "第十批:夜市攤位密集人群,分區逐個移除",
+    "ig92": "第十批:中壢夜市牌樓下舉機人群,分區逐個移除",
+    "ig93": "第十批:信義商圈夜間行人潮,分區逐個移除",
+    "ig94": "第十批:澳門新葡京前人山人海縮圖,分區移除前景人群",
+    "ig95": "第十批:鹿港老街假日人潮頭海,分區逐個移除",
+    "ig96": "第十批:東京巨蛋前散場人群,分區逐個移除",
+    "ig97": "第十批:夜市燈光拖影人潮與字卡,純調色保拖影",
+    "ig98": "第十批:檳城夜市用餐人群,前景女子保護分區移除",
+    "ig99": "第十批:夜間排隊人龍,分區逐個移除",
+    "ig100": "第十批:吉隆坡夜市燈籠街與駐唱雙人,保駐唱者分區移除人群",
 }
 RES_OK = ("人", "傘", "車", "行李", "背包", "推車", "垃圾桶", "錐", "摩托", "單車", "腳踏", "電線", "桿",
           "立牌", "架子", "金屬架", "輪胎", "輪子", "車牌")
@@ -124,9 +144,9 @@ HINT_FORCE_CROP = {
     # Muse ig31-40 驗收修正：裁掉前景（模糊人群下半身/右側前景傘臂），移除會留鬼影故走裁切
     "ig31": {"right": 25.0, "bottom": 25.0},
     "ig36": {"right": 25.0, "bottom": 25.0},
-    "ig44": {"left": 25.0},   # 左緣半身路人移除留鬼影 → 整段裁出（Muse 驗收修正）
     "ig56": {"bottom": 25.0},  # 天橋下前景人群裁掉下半（移除留塗抹鬼影）
     "ig63": {"right": 20.0},   # 路口三角錐與黃色路障裁出畫面（protect_car1 分片誤刪主體，改裁切）
+    "ig85": {"left": 20.0},   # 左緣半身路人移除留鬼影 → 裁出畫面（主體老人手機不動）
     "ig71": {"left": 25.0, "right": 20.0},  # 夜市雙主體：左右邊緣路人移除留鬼影 → 裁掉兩側邊緣（主體雙人保留）
 }
 NO_CROP = {"ig02", "ig12", "ig48", "ig59", "ig74", "ig79"}  # 河岸遠景靠裁切會把人群裁出畫面外（假清除），改全畫面偵測清除；ig48 玻璃塗鴉特寫禁裁（右裁會切到文字）；ig59 長椅三人禁裁（左裁會切到左側長者）
@@ -175,7 +195,7 @@ MODE = {
     # ig47 圖卡文字純調色 crop_grade_only；其餘無人物/街景走 aggressive 預設
     "ig42": "protect1",
     "ig43": "keep_people",
-    "ig44": "crop_grade_only",
+    "ig44": "protect1",
     "ig47": "crop_grade_only",
     "ig48": "crop_grade_only",
     # 第六批直出照（2026-12-15）：車輛主體 → protect_car1 保最大車；多人合照/人群 → keep_people；
@@ -213,6 +233,29 @@ MODE = {
     "ig78": "keep_people",
     "ig79": "crop_grade_only",
     "ig80": "crop_grade_only",
+    # 第九批（2026-12-15）：單人主體像 protect1；ig87 的士 protect_car1；ig86 騎士小景/aggressive；
+    # 親密特寫/字條/自拍塗鴉 ig83/88/90 crop_grade_only；ig84/85 protect1
+    "ig81": "protect1",
+    "ig82": "crop_grade_only",
+    "ig83": "crop_grade_only",
+    "ig84": "protect1",
+    "ig85": "crop_grade_only",
+    "ig87": "protect_car1",
+    "ig88": "crop_grade_only",
+    "ig89": "protect1",
+    "ig90": "crop_grade_only",
+    # 第十批密集人群專攻（Muse 2026-12-16）：分區逐個移除策略（見 _collect 密集分支）；
+    # ig97 拖影光軌不可分區移除 → crop_grade_only；ig98 前景女子 protect1、ig100 駐唱雙人 protect2
+    "ig91": "keep_people",
+    "ig92": "keep_people",
+    "ig93": "keep_people",
+    "ig94": "keep_people",
+    "ig95": "keep_people",
+    "ig96": "keep_people",
+    "ig97": "crop_grade_only",
+    "ig98": "protect1",
+    "ig99": "keep_people",
+    "ig100": "protect2",
 }
 
 
@@ -789,26 +832,24 @@ def _collect_protected_people(bgr, keep_all: bool = False):
         dense = (n >= 20) or (_mask_union_ratio(removable, H, W) > 0.25)
         meta = {"dense": dense, "dense_ratio": 0.0}
         if dense:
+            # Muse ig91-100 分區逐個移除策略（取代舊「只修前景大路人/>25%整批不修」）：
+            # 只保最大偵測主體＋被其 bbox 覆蓋 >50% 的本身碎片，其餘由近到遠逐個移除，
+            # 每塊遮罩 <8% 由移除端把關，逐塊自檢鬼影/糊塊（remove_object_at 內建 _ghost_repair）。
+            _largest = uniq[0] if uniq else None
             protected, removable = [], []
             for f in uniq:
-                h_r, a_r, cx, cy, edge = metrics[tuple(int(v) for v in f["box"])]
-                fg_big = (h_r >= 0.15) and (cy >= 0.55)
-                if fg_big and _qwen_is_passerby(bgr, f["box"]):
-                    removable.append(f)
+                if _largest is not None and (f is _largest
+                                              or _cover_frac(f["box"], _largest["box"]) > 0.50):
+                    protected.append(f)
                 else:
-                    protected.append(f)  # 遠處人群保留氛圍
+                    removable.append(f)
             protected, removable = _split_fragments(protected, removable, H, W)
-            ratio = _mask_union_ratio(removable, H, W)
-            meta["dense_ratio"] = ratio
-            if ratio > 0.25:
-                meta["dense_skip"] = True
-                print(f"[密集人群] 預估移除遮罩 {ratio*100:.1f}% 仍 >25% → "
-                      f"保留氛圍，不做人物硬修")
-                protected += removable
-                removable = []
-            else:
-                print(f"[密集人群] 人物 {n} 人、預估移除遮罩 {ratio*100:.1f}%（≤25%）→ "
-                      f"只修前景大路人 {len(removable)} 人，遠處 {len(protected)} 人保留氛圍")
+            removable.sort(key=lambda f: (-metrics[tuple(int(v) for v in f["box"])][3],
+                                          -metrics[tuple(int(v) for v in f["box"])][0]))
+            meta["dense_ratio"] = _mask_union_ratio(removable, H, W)
+            meta["dense_partition"] = True
+            print(f"[密集人群] 人物 {n} 人 → 只保最大主體 {len(protected)} 人，其餘 {len(removable)} 人"
+                  f"由近到遠分區逐個移除（預估聯集遮罩 {meta['dense_ratio']*100:.1f}%，每塊<8%、逐塊自檢）")
 
     # 臉部框 = bbox 上方 1/4。密集人群只對前景主體設框，遠處小人物不干擾修復。
     box_src = protected
@@ -878,11 +919,24 @@ def _remove_persons_except_largest(bgr, keep_n, types_extra):
     } for p in protected]
     print(f"[主體保護] 保留 {len(protected)} 位（前景主體/遠處氛圍），"
           f"移除其餘 {len(targets)} 人")
-    targets.sort(key=lambda f: _area(f))
+    if dense:
+        # 由近到遠已在 _collect 排序（targets 維持該順序）；每塊<8%、最多 24 人分區迭代
+        pass
+    else:
+        targets.sort(key=lambda f: _area(f))
     cur = bgr
     removed_labels = {}
     n_done = 0
-    for f in targets[:40]:
+    for f in targets[:(24 if dense else 40)]:
+        if dense:
+            _mk = f.get("mask")
+            if _mk is not None:
+                _mr = float((np.asarray(_mk) > 0).sum()) / float(H * W)
+            else:
+                _mr = _area(f) / float(H * W)
+            if _mr > 0.08:
+                print(f"[密集人群] 跳過過大單塊（{_mr*100:.1f}% >8%）：{f['box']}")
+                continue
         x1, y1, x2, y2 = f["box"]
         pct = [x1 / W * 100, y1 / H * 100, x2 / W * 100, y2 / H * 100]
         patched, _b = declutter.remove_object_at(
@@ -894,9 +948,8 @@ def _remove_persons_except_largest(bgr, keep_n, types_extra):
             removed_labels[f["label"]] = removed_labels.get(f["label"], 0) + 1
     if types_extra:
         if dense:
-            # Muse 2026-12-14 09:42：密集人群遮罩不硬修；只修前景大路人，
-            # 不再清雜物（避免總遮罩超過 25% 並保留遠處氛圍）。
-            print("[密集人群] 跳過非人物雜物清理（維持遮罩 ≤25%、保留氛圍）")
+            # 密集分區移除期間不另清非人物雜物（避免干擾逐塊自檢與場景道具）
+            print("[密集人群] 跳過非人物雜物清理（分區逐個移除中）")
         else:
             # 非人物雜物清理也必須扣除主體保護區（Muse v12 #3：ig06 臉/手）
             _prot_pct = [[p["box"][0]/W*100, p["box"][1]/H*100,
@@ -1367,10 +1420,10 @@ def run_one(tag: str) -> dict:
         except Exception as e:
             print(f"[提亮] 跳過: {e}")
 
-    # Muse ig71-80：場景 LUT（自動選檔、70% 混合原圖、膚色保護）
+    # Muse ig71-80：場景 LUT（自動選檔、混合原圖、膚色保護；ig81 起強度預設 80%）
     polished, _lut_name = polish.apply_scene_lut(polished)
     rep["lut"] = _lut_name
-    print(f"[LUT] 選用 {_lut_name}（強度70%混合、膚色保護）")
+    print(f"[LUT] 選用 {_lut_name}（膚色保護）")
 
     rep["removed"] = labels
     rep["repairs"] = int(getattr(declutter, "ghost_repairs", 0)) + residue_n + ghost_extra
@@ -1469,7 +1522,7 @@ def run_one(tag: str) -> dict:
         f"保護區∩遮罩={rep.get('prot_overlap', 0)}px 臉部∩遮罩={rep.get('face_overlap', 0)}px\n"
         f"密集人群: {'是（只修前景大路人、遠處保留氛圍，預估遮罩 ' + format(rep.get('dense_ratio', 0.0) * 100, '.1f') + '%）' if rep.get('dense') else '否'}\n"
         f"GDINO偵測清單: {rep.get('gdino_detected') or '（未執行）'}｜GDINO+SAM移除: {rep.get('gdino_removed') or {}}｜模型錯誤: {rep.get('gdino_error') or '無'}\n"
-        f"LUT: {rep.get('lut') or '未套用'}（強度70%混合、膚色保護）\n"
+        f"LUT: {rep.get('lut') or '未套用'}（膚色保護）\n"
         f"移除: {rem_txt}\n"
         f"重修次數（鬼影+殘留）: {rep['repairs']}\n"
         f"自檢結果: {'通過' if _self_pass else '未通過（修後仍有偵測）'}\n"

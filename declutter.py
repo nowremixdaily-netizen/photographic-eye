@@ -741,7 +741,46 @@ def _inpaint_region(bgr: np.ndarray, mask: np.ndarray,
         canvas = bgr.copy()
         canvas[cy1:cy2, cx1:cx2] = out_crop
         # hard_paste 回 PIL（唯讀 buffer）→ 複製成可寫 numpy
-        return np.array(hard_paste(bgr, canvas, mask))
+        merged = np.array(hard_paste(bgr, canvas, mask))
+        # 修復痕跡消除（2026-12-16 用戶回報「修復太差」）：硬邊界＋過滑貼片是主要「奇怪」來源。
+        # 1) 邊界羽化：遮罩內緣 5px 由原圖漸變到修補圖（遮罩已膨脹，緣環原像素多為背景，不會 resurrection 人影）
+        # 2) 噪點匹配：以遮罩外圍環的高頻噪聲 sigma 幫修補區加同量級噪點，讓糊片紋理與周圍一致
+        try:
+            m_bin = (mask > 0).astype(np.uint8)
+            if int(m_bin.sum()) >= 200:
+                dist = cv2.distanceTransform(m_bin, cv2.DIST_L2, 5)
+                alpha = np.clip(dist / 5.0, 0.0, 1.0)[:, :, None]
+                ring = (cv2.dilate(m_bin, np.ones((21, 21), np.uint8)) > 0) & (m_bin == 0)
+                if int(ring.sum()) >= 200:
+                    blur = cv2.GaussianBlur(bgr, (0, 0), 1.2)
+                    hf = bgr.astype(np.float32) - blur.astype(np.float32)
+                    sigma = float(hf[ring].std())
+                    sigma = min(max(sigma, 0.0), 12.0)
+                    if sigma >= 0.8:
+                        rng = np.random.default_rng(42)
+                        noise = rng.normal(0.0, sigma, merged.shape).astype(np.float32)
+                        merged = np.clip(merged.astype(np.float32) + noise * alpha * m_bin[:, :, None],
+                                         0, 255).astype(np.uint8)
+                # 亮度場抹平（2026-12-16「修復太差」主因）：修補區若保留原人形低頻明暗，
+                # 深色室內/陰影場景會浮出半透明人影。把修補區 LAB L 的低頻換成遮罩外圍
+                # 插值出的背景亮度場（inpaint L 再低通），只保留修補紋理高頻，人形明暗輪廓消失。
+                try:
+                    _lab = cv2.cvtColor(merged, cv2.COLOR_BGR2LAB)
+                    _Lf = _lab[:, :, 0].astype(np.float32)
+                    _field = cv2.inpaint(_lab[:, :, 0], (m_bin * 255).astype(np.uint8),
+                                         6, cv2.INPAINT_TELEA).astype(np.float32)
+                    _low_patch = cv2.GaussianBlur(_Lf, (0, 0), 18)
+                    _field_low = cv2.GaussianBlur(_field, (0, 0), 18)
+                    _lab[:, :, 0] = np.clip(_field_low + (_Lf - _low_patch) * 0.8, 0, 255).astype(np.uint8)
+                    merged = cv2.cvtColor(_lab, cv2.COLOR_LAB2BGR)
+                except Exception as _le:
+                    _dlog(f"貼回亮度場抹平跳過: {_le}")
+                blended = bgr.astype(np.float32) * (1.0 - alpha) + merged.astype(np.float32) * alpha
+                merged = merged.copy()
+                merged[m_bin > 0] = blended[m_bin > 0].astype(np.uint8)
+        except Exception as _pe:
+            _dlog(f"貼回羽化/噪點匹配跳過: {_pe}")
+        return merged
 
     out = _attempt(backend)
     if out is None:

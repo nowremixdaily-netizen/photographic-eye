@@ -257,6 +257,9 @@ MODE = {
     # （ig91 24 區／ig95 23 區，單塊<8%，逐塊自檢；attempt 檔 line_igXX_segmented_attempt.jpg 留證），
     # 目視 QC 不過：遮擋型密集人群逐人移除 LaMa/SDXL 皆留灰色矩形/半透明鬼影（離線 A/B 亦同）
     # → 品質門檻退回裁切版出貨，報告誠實標示，不冒充調色為分區移除。
+    # 2026-12-16 22:23 Hugh 核准人群判準（取代強制清人）：密集路徑先經 qwen 五判準
+    # （scoring.analyze_crowd_judgment，見 _collect 密集分支），keep→全員保護不移除。
+    # ig91-100 複判全 keep（詳 docs/HARD_PASTE_VERIFY.md），定版維持 crop_grade_only（人群保留）。
     "ig91": "crop_grade_only",
     "ig92": "crop_grade_only",
     "ig93": "crop_grade_only",
@@ -852,24 +855,37 @@ def _collect_protected_people(bgr, keep_all: bool = False):
         dense = (n >= 20) or (_mask_union_ratio(removable, H, W) > 0.25)
         meta = {"dense": dense, "dense_ratio": 0.0}
         if dense:
-            # Muse ig91-100 分區逐個移除策略（取代舊「只修前景大路人/>25%整批不修」）：
-            # 只保最大偵測主體＋被其 bbox 覆蓋 >50% 的本身碎片，其餘由近到遠逐個移除，
-            # 每塊遮罩 <8% 由移除端把關，逐塊自檢鬼影/糊塊（remove_object_at 內建 _ghost_repair）。
-            _largest = uniq[0] if uniq else None
-            protected, removable = [], []
-            for f in uniq:
-                if _largest is not None and (f is _largest
-                                              or _cover_frac(f["box"], _largest["box"]) > 0.50):
-                    protected.append(f)
-                else:
-                    removable.append(f)
-            protected, removable = _split_fragments(protected, removable, H, W)
-            removable.sort(key=lambda f: (-metrics[tuple(int(v) for v in f["box"])][3],
-                                          -metrics[tuple(int(v) for v in f["box"])][0]))
-            meta["dense_ratio"] = _mask_union_ratio(removable, H, W)
-            meta["dense_partition"] = True
-            print(f"[密集人群] 人物 {n} 人 → 只保最大主體 {len(protected)} 人，其餘 {len(removable)} 人"
-                  f"由近到遠分區逐個移除（預估聯集遮罩 {meta['dense_ratio']*100:.1f}%，每塊<8%、逐塊自檢）")
+            # Hugh 核准人群判準（2026-12-16，取代無條件清人）：先由 qwen 依五項標準判 keep/remove，
+            # keep=人群即主題/氛圍，全員保護不移除；remove=有明確主體且人群屬干擾，才走下方分區移除。
+            _cj = scoring.analyze_crowd_judgment(jpg_of(bgr))
+            meta["crowd_verdict"] = _cj.get("verdict", "keep")
+            meta["crowd_reason"] = _cj.get("reason", "")
+            print(f"[密集人群] qwen 人群判斷={meta['crowd_verdict']}：{_cj.get('reason', '')}"
+                  f"（主體={_cj.get('main_subject', '')} 人群~{_cj.get('crowd_ratio_pct', 0)}%"
+                  f" 行為={_cj.get('crowd_behavior', '')} 清後變空={_cj.get('removing_would_empty', False)}）")
+            if meta["crowd_verdict"] == "keep":
+                protected, removable = list(uniq), []
+                meta["dense_ratio"] = 0.0
+                print(f"[密集人群] 判定保留人群：{n} 人全數保護，不移除")
+            else:
+                # Muse ig91-100 分區逐個移除策略（取代舊「只修前景大路人/>25%整批不修」）：
+                # 只保最大偵測主體＋被其 bbox 覆蓋 >50% 的本身碎片，其餘由近到遠逐個移除，
+                # 每塊遮罩 <8% 由移除端把關，逐塊自檢鬼影/糊塊（remove_object_at 內建 _ghost_repair）。
+                _largest = uniq[0] if uniq else None
+                protected, removable = [], []
+                for f in uniq:
+                    if _largest is not None and (f is _largest
+                                                  or _cover_frac(f["box"], _largest["box"]) > 0.50):
+                        protected.append(f)
+                    else:
+                        removable.append(f)
+                protected, removable = _split_fragments(protected, removable, H, W)
+                removable.sort(key=lambda f: (-metrics[tuple(int(v) for v in f["box"])][3],
+                                              -metrics[tuple(int(v) for v in f["box"])][0]))
+                meta["dense_ratio"] = _mask_union_ratio(removable, H, W)
+                meta["dense_partition"] = True
+                print(f"[密集人群] 人物 {n} 人 → 只保最大主體 {len(protected)} 人，其餘 {len(removable)} 人"
+                      f"由近到遠分區逐個移除（預估聯集遮罩 {meta['dense_ratio']*100:.1f}%，每塊<8%、逐塊自檢）")
 
     # 臉部框 = bbox 上方 1/4。密集人群只對前景主體設框，遠處小人物不干擾修復。
     box_src = protected
@@ -1410,6 +1426,8 @@ def run_one(tag: str) -> dict:
         rep["dense"] = bool(pmeta.get("dense"))
         rep["dense_ratio"] = float(pmeta.get("dense_ratio", 0.0))
         rep["dense_skip"] = bool(pmeta.get("dense_skip"))
+        rep["crowd_verdict"] = pmeta.get("crowd_verdict", "")
+        rep["crowd_reason"] = pmeta.get("crowd_reason", "")
         labels = rlabels
         if n_done or rlabels:
             rep["executed"] = True
@@ -1748,7 +1766,7 @@ def run_one(tag: str) -> dict:
         f"主體保護統計: 偵測人數={rep.get('n_people', 0)} 保護人數={rep.get('n_protected', 0)} "
         f"移除人數={rep.get('n_removed_people', 0)} "
         f"保護區∩遮罩={rep.get('prot_overlap', 0)}px 臉部∩遮罩={rep.get('face_overlap', 0)}px\n"
-        f"密集人群: {'是（只修前景大路人、遠處保留氛圍，預估遮罩 ' + format(rep.get('dense_ratio', 0.0) * 100, '.1f') + '%）' if rep.get('dense') else '否'}\n"
+        f"密集人群: {'是（qwen 判斷=' + str(rep.get('crowd_verdict') or '未判') + '，' + str(rep.get('crowd_reason') or '') + '；分區移除預估遮罩 ' + format(rep.get('dense_ratio', 0.0) * 100, '.1f') + '%）' if rep.get('dense') else '否'}\n"
         f"GDINO偵測清單: {rep.get('gdino_detected') or '（未執行）'}｜GDINO+SAM移除: {rep.get('gdino_removed') or {}}｜模型錯誤: {rep.get('gdino_error') or '無'}\n"
         f"LUT: {rep.get('lut') or '未套用'}（膚色保護）\n"
         f"移除: {rem_txt}\n"

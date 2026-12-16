@@ -53,7 +53,7 @@ reasons 用 30 字內繁體中文。
 
 SCENE_PROMPT = """分析這張照片的拍攝意圖與干擾元素（攝影眼標準：先定唯一主體、減法優先），只輸出 JSON：
 {"main_subject": "唯一主體，10字內繁體中文（若畫面有兩個同等強的興趣點搶戲，填第一眼看到的那個）",
- "is_about_people": <true 或 false，照片的主角/重點是不是「這些人本身」。人像、團體照、婚禮、家庭合照、刻意拍的人物紀念照=true。旅遊景點/建築/風景/街景/美食/物品照裡「順便入鏡的路人遊客」不算主體→false（大眾通常希望這種路人被移除）>,
+ "is_about_people": <true 或 false，照片的主角/重點是不是「這些人本身」。人像、團體照、婚禮、家庭合照、刻意拍的人物紀念照=true。密集人群判準（Hugh 核准，優先於一般路人移除）：①有明確單一主體時，主體外的人才是干擾→false；②人群佔畫面 >40% 且無單一主體，人群即主題=true；③人群有共同行為（排隊/逛夜市/逛街/用餐/看表演）=氛圍=true，方向雜亂路過才是干擾→false；④清掉人後畫面會變空（夜市只剩空攤位/空街道）→true；⑤圖上有「人山人海」等文字線索→true。總原則：清掉人後照片變更好才算干擾，變空就是主題。旅遊景點/建築/風景/美食照裡「順便入鏡的路人遊客」→false>,
  "distracting_people": <true 或 false，畫面中是否有「非主角的路人/遊客/背影路人」干擾主體（就算主體是建築或風景也算）。沒有則 false>,
  "clutter_classes": <列出實際出現且「遮擋/干擾主體」的類型，從 person,car,bus,truck,bicycle,motorcycle,backpack,handbag,umbrella,suitcase。只要是干擾主體的路人/遊客就要列 person（旅遊照、街景照很常見）；路人手持物（背包/手提包/雨傘/行李箱）跟著人一起列入；車輛路障若搶注意力也列入。只有當照片主題就是這些人本身（合照/人像）時才不要列 person。沒有干擾就空陣列>,
  "distracting_objects": <列出主體周圍搶注意力的非類別干擾物，繁體中文短詞，例如：頭上長出的電線桿/招牌邊緣突出的鐵條/垃圾桶/交通錐/安全帽。沒有則空陣列>,
@@ -197,6 +197,69 @@ def analyze_scene(image_bytes: bytes, model: str = DEFAULT_MODEL) -> Optional[di
         "wide_angle": _as_bool(data.get("wide_angle"), default=False),
         "has_horizon": _as_bool(data.get("has_horizon"), default=False),
     }
+
+
+# --- 密集人群保留/清除判定（Hugh 核准標準，2026-12-16；取代無條件清人）---
+# 判準：1 先問主體是誰（有明確單一主體→主體外的人是干擾）；2 人群 >40% 且無單一主體→人群即主題保留；
+# 3 人群有共同行為（排隊/逛夜市/看演唱會）=氛圍保留，方向雜亂路過=干擾；
+# 4 清掉後畫面變空（夜市剩空攤位）=不該清；5 圖上文字線索（人山人海）=作者要人群。
+# 總原則：清掉人後照片變更好還是變空？變空不要清。
+CROWD_JUDGE_PROMPT = """你是攝影眼的人群判讀員。先問：這張照片的主體是誰？再依 Hugh 五項判準判斷畫面中的人群該保留還是清除，只輸出 JSON：
+{"main_subject": "主體，10字內繁中（無單一主體填「無（人群即主題）」）",
+ "has_single_subject": <true=有明確單一主體（人物/建築/物品）且第一眼可辨；false=沒有>,
+ "crowd_ratio_pct": <人群佔畫面比例估計，整數 0-100>,
+ "crowd_behavior": "<共同行為：排隊/逛夜市逛街/用餐/看表演演唱會/散場離場/方向雜亂路過/無，填最接近的一項>",
+ "common_behavior": <true=人群有共同行為（排隊、逛夜市、逛街、用餐、看表演）；方向雜亂路過=false>,
+ "text_clue": "<圖上與人群主題相關的文字，沒有就空字串，例如「人山人海」>",
+ "removing_would_empty": <true=把人清掉後畫面會變空（夜市剩空攤位、街道空無一物、照片失去重點）；false=清掉後主體仍完整、畫面更好>,
+ "verdict": "<keep 或 remove：依總原則——清掉人後照片變更好=remove；變空=keep；人群>40%且無單一主體=keep；有共同行為=keep；有文字線索=keep；有明確單一主體且人群方向雜亂路過、清後畫面更好=remove>",
+ "reason": "<40字內繁中，依五項判準逐項說明判定理由>"}"""
+
+_crowd_judge_cache: dict = {}
+
+
+def analyze_crowd_judgment(image_bytes: bytes, model: str = DEFAULT_MODEL) -> dict:
+    """密集人群保留/清除判定（qwen2.5vl）。回傳必含 verdict（keep/remove）與 reason；失敗保守 keep。
+    程式端硬規則（不全信 qwen）：清後變空→keep；人群>40%且無單一主體→keep；文字線索→keep。"""
+    import hashlib
+    key = hashlib.md5(image_bytes or b"").hexdigest()
+    if key in _crowd_judge_cache:
+        return dict(_crowd_judge_cache[key])
+    data = _ask(image_bytes, CROWD_JUDGE_PROMPT, model) if image_bytes else None
+    if not data:
+        out = {"verdict": "keep", "reason": "人群判定失敗（qwen 無回應），保守保留人群",
+               "main_subject": "", "has_single_subject": False, "crowd_ratio_pct": 0,
+               "crowd_behavior": "", "common_behavior": False, "text_clue": "",
+               "removing_would_empty": True}
+        _crowd_judge_cache[key] = out
+        return dict(out)
+    verdict = str(data.get("verdict", "keep")).strip().lower()
+    if verdict not in ("keep", "remove"):
+        verdict = "keep"
+    out = {
+        "verdict": verdict,
+        "reason": str(data.get("reason", "")).strip()[:160],
+        "main_subject": str(data.get("main_subject", "")).strip()[:20],
+        "has_single_subject": _as_bool(data.get("has_single_subject"), default=False),
+        "crowd_ratio_pct": _clamp(data.get("crowd_ratio_pct"), default=0),
+        "crowd_behavior": str(data.get("crowd_behavior", "")).strip()[:20],
+        "common_behavior": _as_bool(data.get("common_behavior"), default=False),
+        "text_clue": str(data.get("text_clue", "")).strip()[:30],
+        "removing_would_empty": _as_bool(data.get("removing_would_empty"), default=False),
+    }
+    # 程式端硬規則覆寫（Hugh 判準 2/4/5；qwen 判 remove 但觸發任一條 → 改 keep 並註明）
+    _override = ""
+    if out["removing_would_empty"]:
+        _override = "清後變空（判準4）"
+    elif not out["has_single_subject"] and out["crowd_ratio_pct"] > 40:
+        _override = f"人群{out['crowd_ratio_pct']}%且無單一主體（判準2）"
+    elif out["text_clue"] and any(k in out["text_clue"] for k in ("人山人海", "人潮", "人海")):
+        _override = f"圖上文字線索「{out['text_clue']}」（判準5）"
+    if _override and out["verdict"] == "remove":
+        out["verdict"] = "keep"
+        out["reason"] = (out["reason"] + f"｜程式覆寫改保留：{_override}").strip("｜")[:160]
+    _crowd_judge_cache[key] = out
+    return dict(out)
 
 
 VERIFY_PROMPT = """這張照片裡還有任何 person(人)、car(汽車)、bus、truck、bicycle、motorcycle 殘留嗎？

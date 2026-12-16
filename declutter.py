@@ -52,7 +52,7 @@ TILE_OVERLAP = 0.55
 
 # --- 遮罩設定（2026-12-12 v6：遮罩只來自目標分割，膨脹 0.5% 圖寬）---
 MASK_DILATE_W_PCT = 0.015      # 膨脹 ≈ 圖寬 1.5%（1080px 下 12-20px，Muse 2026-12-13）
-PERSON_SHADOW_EXT = 0.35       # 影子/倒影偵測最大向下搜尋（bbox 高 35%，逐像素只蓋實際暗處）
+PERSON_SHADOW_EXT = 0.85       # 影子/倒影偵測最大向下搜尋（bbox 高 85%，逐像素只蓋實際暗處；ig87 黃板長影尖端修正）
 SHADOW_Luma_MARGIN = 0.82      # 像素亮度 < 參考路面×0.82 → 視為影子/倒影
 MASK_RATIO_MIN = 0.0005        # <0.05% 才算遮罩異常（遠處小人群也要能修）
 MASK_RATIO_MAX = 0.40          # 遮罩 sanity 上限（超過分區切條）
@@ -504,7 +504,10 @@ def _shadow_strip_mask(bgr: np.ndarray, box: list[float],
     sy1, sy2 = int(round(y2)), min(h, int(round(y2 + ext)))
     if sy2 - sy1 < 3 or x2 - x1 < 3:
         return None
-    sx1, sx2 = max(0, int(x1) - 2), min(w, int(x2) + 2)
+    # 影子可能斜向長出（低角度日光）：搜尋範圍放寬到框寬 ±200%，仍只取與底部相連的暗像素（下方連通篩選把關）
+    # ig87：fragment 框寬僅 88px，影子尖端在框右 +138px、向下 +178px（≈1.6 倍框寬 / 0.83 倍框高），±100% 會切斷。
+    _bw = max(1.0, x2 - x1)
+    sx1, sx2 = max(0, int(x1 - 2.0 * _bw)), min(w, int(x2 + 2.0 * _bw))
     strip = bgr[sy1:sy2, sx1:sx2]
     if strip.size == 0:
         return None
@@ -529,10 +532,30 @@ def _shadow_strip_mask(bgr: np.ndarray, box: list[float],
     dark = cv2.morphologyEx(dark, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
     n, labels, stats, _ = cv2.connectedComponentsWithStats(dark)
     out = np.zeros_like(dark)
+    # 只保留「在 box 底部 x 範圍內頂到 strip 頂端」的暗區——影子是從腳下長出來的；
+    # 搜尋範圍放寬後，旁邊三角錐/欄杆的影子也會頂到 strip 頂端，必須以 x 範圍把關（ig87 複驗）。
+    _ix1 = max(0, int(x1 - sx1) - 10); _ix2 = min(dark.shape[1], int(x2 - sx1) + 10)
+    _top_labels = set(int(v) for v in np.unique(labels[:3, _ix1:_ix2]) if v > 0)
     for i in range(1, n):
-        # 只保留與 box 底部（strip 頂端）相連的暗區——影子是從腳下長出來的
-        if stats[i, cv2.CC_STAT_TOP] <= 2:
+        if i in _top_labels:
             out[labels == i] = 255
+    # 鏈式接續（ig87 黃板長影）：影子遠端常被板縫亮線/半影切斷成獨立暗塊。
+    # 把與已選影子相距 gap 內的暗連通塊一併納入（仍只取實際暗像素），重複至穩定。
+    if out.max() > 0:
+        _gap = int(min(35, max(11, round(_bw * 0.25))))
+        if _gap % 2 == 0:
+            _gap += 1
+        for _ in range(3):
+            _dil = cv2.dilate(out, np.ones((_gap, _gap), np.uint8))
+            _hit = [int(v) for v in np.unique(labels[_dil > 0]) if v > 0]
+            _added = False
+            for _i in _hit:
+                _comp = (labels == _i)
+                if not (out[_comp] > 0).any():
+                    out[_comp] = 255
+                    _added = True
+            if not _added:
+                break
     if out.max() == 0:
         return None
     canvas = np.zeros((h, w), dtype=np.uint8)
@@ -1012,6 +1035,12 @@ def _ghost_repair(bgr: np.ndarray, out: np.ndarray, mask: np.ndarray,
         sub, _ = _apply_face_protection(sub, h, w, f"鬼影重修#{attempt+1}")
         if (sub > 0).sum() < 30:
             return out
+        # 防膨脹（ig87 複驗）：重修子遮罩不得膨脹超過原遮罩 2 倍且 >8%——
+        # 區內誤偵測（欄杆被當人/車）+ build_mask 影子/膨脹曾把 2.4% 遮罩膨成 10.2% 欲抹掉整片欄杆區。
+        _sub_ratio_pre = float((sub > 0).sum()) / float(sub.size)
+        if _sub_ratio_pre > BATCH_MASK_RATIO_CAP and _sub_ratio_pre > 2.0 * _mask_area:
+            _dlog(f"自檢重修跳過：子遮罩膨脹過大（{_sub_ratio_pre*100:.1f}% > 原遮罩 2 倍）保留原修復")
+            return out
         # 模糊修復改走備援後端（LaMa 糊 → SDXL 原生；反之亦然）
         # Muse 19:11：大遮罩塊優先 LaMa（SDXL 高強度會把人形重建回來）
         _sub_ratio = float((sub > 0).sum()) / float(sub.size)
@@ -1416,6 +1445,22 @@ def remove_object_at(bgr: np.ndarray, bbox_pct: list[float],
                 _shifted = np.zeros_like(mask)
                 _shifted[_dy:, :] = mask[:-_dy, :]
                 mask = np.maximum(mask, _shifted)
+        # 連影子一起移除（ig87：人清掉但黃板上長影殘留）：併入 box 下方實際暗區（斜向 ±2 倍框寬、
+        # 向下 85% 框高，鏈式接續被板縫切斷的影子尖端），只蓋實際暗像素；
+        # 後方主體/臉部扣除照常，保護區 ∩ 遮罩仍為 0。只在有分割遮罩時併入——
+        # box 矩形路徑（欄杆/路障等目標）併影子曾把鄰近欄杆影一併吃進造成透影（ig87 複驗）。
+        try:
+            _sm = _shadow_strip_mask(bgr, box, PERSON_SHADOW_EXT)
+            if _sm is not None:
+                # 影子半影邊緣也要吃掉（只蓋最暗芯會留淡影輪廓＋填補被半影染色，ig87 複驗）
+                _sm = cv2.dilate(_sm, np.ones((9, 9), np.uint8))
+                # 安全閥：影子面積 > 本體 2 倍多半是吃到旁邊設施的影子（ig87 誤判目標影子達 2.7 倍）→ 不併
+                if int((_sm > 0).sum()) <= 2.0 * max(1, int((mk > 0).sum())):
+                    mask = np.maximum(mask, _sm)
+                else:
+                    _dlog(f"影子跳過併入：影子面積 {int((_sm > 0).sum())}px > 本體 2 倍（疑似誤吃鄰近影子）")
+        except Exception:
+            pass
     else:
         exp = _expand_box_ground(box, bgr.shape, down=down, side=0.03, up=0.03)
         mask = _mask_union_rects(bgr.shape, [exp])

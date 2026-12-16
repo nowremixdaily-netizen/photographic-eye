@@ -150,12 +150,12 @@ HINT_FORCE_CROP = {
     "ig92": {"bottom": 25.0},  # 牌樓下舉機人群裁掉前排
     "ig95": {"bottom": 25.0},  # 鹿港老街人潮裁掉前景頭海前排
     "ig96": {"bottom": 25.0},  # 東京巨蛋前散場人群裁掉前景排（批次移除留橫向鬼影帶）
-    "ig85": {"left": 20.0},   # 左緣半身路人移除留鬼影 → 裁出畫面（主體老人手機不動）
+    "ig85": {"left": 25.0},   # 左裁25%清掉左側人群（手機完整保留在左緣）；裁切邊緣小腿殘段由 _repair_ig85_left_sliver 定區清除
     "ig71": {"left": 25.0, "right": 20.0},  # 夜市雙主體：左右邊緣路人移除留鬼影 → 裁掉兩側邊緣（主體雙人保留）
 }
-NO_CROP = {"ig02", "ig12", "ig48", "ig59", "ig74", "ig79"}  # 河岸遠景靠裁切會把人群裁出畫面外（假清除），改全畫面偵測清除；ig48 玻璃塗鴉特寫禁裁（右裁會切到文字）；ig59 長椅三人禁裁（左裁會切到左側長者）
+NO_CROP = {"ig02", "ig12", "ig48", "ig59", "ig74", "ig79", "ig88"}  # 河岸遠景靠裁切會把人群裁出畫面外（假清除），改全畫面偵測清除；ig48 玻璃塗鴉特寫禁裁（右裁會切到文字）；ig59 長椅三人禁裁（左裁會切到左側長者）
 # ig12 夜街：qwen 判主體在畫面下方 57~89% 卻要裁掉上方 19.5%，屬不確定裁切；保守不裁，保留原構圖
-KEEP_LARGE_VEHICLES = {"ig13"}  # 捷運站：列車常被誤判成公車，保留大型車輛避免拆掉站體
+KEEP_LARGE_VEHICLES = {"ig13", "ig85"}  # 捷運站：列車常被誤判成公車，保留大型車輛避免拆掉站體；ig85 路邊停車是街景一部分，清車會留透影鬼影
 MODE = {
     "ig04": "lama",   # 市場走道：SDXL 連續幻覺（紅肉/人臉倒影）→ LaMa 紹理填補（不無中生有）
     "ig06": "protect2",
@@ -253,6 +253,10 @@ MODE = {
     # 分區逐人移除實測鬼影累積（每人一塊<8% 但連續覆蓋鄰人像素越抹越糊）→ 改裁切人群區/批次聯集：
     # 可裁的人群帶（91/92/95）crop_grade_only＋底部強制裁切；93/96 試 aggressive 批次聯集移除；
     # 94/98/99/100 純調色保全員（移除必留鬼影，完整優於清除）
+    # 2026-12-16 21:04 複驗（Muse 要求 ig91/ig95 分區移除須有 log 證據）：已實跑分區逐人移除
+    # （ig91 24 區／ig95 23 區，單塊<8%，逐塊自檢；attempt 檔 line_igXX_segmented_attempt.jpg 留證），
+    # 目視 QC 不過：遮擋型密集人群逐人移除 LaMa/SDXL 皆留灰色矩形/半透明鬼影（離線 A/B 亦同）
+    # → 品質門檻退回裁切版出貨，報告誠實標示，不冒充調色為分區移除。
     "ig91": "crop_grade_only",
     "ig92": "crop_grade_only",
     "ig93": "crop_grade_only",
@@ -493,6 +497,15 @@ def _sam_mask_for_box(bgr, box_px):
     clip = np.zeros_like(m)
     clip[y1:y2, x1:x2] = True
     m = m & clip
+    # 連影子一起移除（ig87 黃板長影）：併入 _shadow_strip_mask 實際暗區（不受框裁切限制；暗＋相連把關）
+    try:
+        _sm = declutter._shadow_strip_mask(
+            bgr, [float(box_px[0]), float(box_px[1]), float(box_px[2]), float(box_px[3])],
+            declutter.PERSON_SHADOW_EXT)
+        if _sm is not None:
+            m = m | (_sm > 0)
+    except Exception:
+        pass
     if int(m.sum()) < 30:
         return None
     return (m.astype(np.uint8)) * 255
@@ -891,6 +904,28 @@ def _collect_protected_people(bgr, keep_all: bool = False):
     return protected, removable, n, meta
 
 
+def _mask_with_shadow(orig_bgr, f):
+    """人物分割遮罩 ∪ 原圖影子遮罩（ig87：順序移除會先填掉影子中段、孤立尖端影子，
+    故影子必須在移除前用原圖算好併入；影子面積 > 本體 2 倍視為誤吃鄰近影子不併）。"""
+    seg = f.get("mask")
+    if seg is None:
+        return None
+    H, W = orig_bgr.shape[:2]
+    m = (np.asarray(seg) > 0)
+    if m.shape[:2] != (H, W):
+        m = cv2.resize(m.astype(np.uint8), (W, H), interpolation=cv2.INTER_NEAREST) > 0
+    union = m.astype(np.uint8) * 255
+    try:
+        sm = declutter._shadow_strip_mask(orig_bgr, f["box"], declutter.PERSON_SHADOW_EXT)
+        if sm is not None:
+            sm = cv2.dilate(sm, np.ones((9, 9), np.uint8))
+            if int((sm > 0).sum()) <= 2.0 * max(1, int((union > 0).sum())):
+                union = np.maximum(union, sm)
+    except Exception:
+        pass
+    return union
+
+
 def _remove_persons_except_largest(bgr, keep_n, types_extra):
     """Muse 2026-12-14 09:42：保護前景大人物、移除背景小人物/邊緣路人。
 
@@ -934,7 +969,7 @@ def _remove_persons_except_largest(bgr, keep_n, types_extra):
     cur = bgr
     removed_labels = {}
     n_done = 0
-    for f in targets[:(24 if dense else 40)]:
+    for _fi, f in enumerate(targets[:(24 if dense else 40)]):
         if dense:
             _mk = f.get("mask")
             if _mk is not None:
@@ -942,13 +977,14 @@ def _remove_persons_except_largest(bgr, keep_n, types_extra):
             else:
                 _mr = _area(f) / float(H * W)
             if _mr > 0.08:
-                print(f"[密集人群] 跳過過大單塊（{_mr*100:.1f}% >8%）：{f['box']}")
+                print(f"[密集分區] 第{_fi+1}區跳過過大單塊（{_mr*100:.1f}% >8%）：{f['box']}")
                 continue
+            print(f"[密集分區] 第{_fi+1}區（由近到遠）box={[int(v) for v in f['box']]} 單塊遮罩 {_mr*100:.2f}%")
         x1, y1, x2, y2 = f["box"]
         pct = [x1 / W * 100, y1 / H * 100, x2 / W * 100, y2 / H * 100]
         patched, _b = declutter.remove_object_at(
             cur, pct, protect_boxes_px=prot_boxes_px, protect_masks=_prot_masks,
-            mask_px=f.get("mask"))
+            mask_px=_mask_with_shadow(bgr, f))
         if patched is not None:
             cur = patched
             n_done += 1
@@ -974,8 +1010,13 @@ def _remove_persons_except_largest(bgr, keep_n, types_extra):
     return cur, removed_labels, n_people, n_done, meta
 
 
-def _remove_except_largest_vehicle(bgr):
-    """ig09：保護最大車輛（經典車主體），其餘車輛+行人逐個移除。"""
+def _remove_except_largest_vehicle(bgr, barrier_boxes_px=None, orig_person_boxes_px=None):
+    """ig09：保護最大車輛（經典車主體），其餘車輛+行人逐個移除。
+
+    barrier_boxes_px：GDINO barrier/guardrail 框（px）。YOLO 常把欄杆+告示牌誤判成
+    bicycle（ig87：橘色欄杆區被當自行車矩形填補成透影）或 person（同區欄杆被當路人，
+    其影子遮罩還會吃掉整片欄杆影），被 barrier 框覆蓋 >80% 的目標跳過移除
+    （欄杆是場景設施；寧可漏清一個人，不可抹掉整片欄杆）。"""
     H, W = bgr.shape[:2]
     types = ["person", "car", "truck", "bus", "motorcycle", "bicycle",
              "umbrella", "backpack", "handbag", "suitcase"]
@@ -991,6 +1032,15 @@ def _remove_except_largest_vehicle(bgr):
                if not protected or f is not protected[0]]
     targets = [f for f in targets
                if all(_iou(f["box"], p["box"]) <= 0.15 for p in protected)]
+    if barrier_boxes_px:
+        _kept_t = []
+        for f in targets:
+            if any(_cover_frac(f["box"], bb) > 0.8 for bb in barrier_boxes_px):
+                print(f"[主體保護] 跳過 barrier 區誤判目標（GDINO barrier 覆蓋>80%）："
+                      f"{f.get('label')} {[int(v) for v in f['box']]}")
+                continue
+            _kept_t.append(f)
+        targets = _kept_t
     print(f"[主體保護] 車輛 {len(vehicles)} 輛，保留最大主體車，移除其餘 {len(targets)} 項")
     declutter.last_protected = [{
         "label": p["label"],
@@ -1003,11 +1053,109 @@ def _remove_except_largest_vehicle(bgr):
     for f in targets[:24]:
         x1, y1, x2, y2 = f["box"]
         pct = [x1 / W * 100, y1 / H * 100, x2 / W * 100, y2 / H * 100]
-        patched, _b = declutter.remove_object_at(cur, pct, protect_boxes_px=prot_boxes_px)
+        # 人物走分割遮罩路徑（+影子併入，ig87 黃板長影）；其餘物品維持 box 矩形路徑
+        # （seg 路徑曾在欄杆區觸發鬼影重修膨脹，box 路徑實測乾淨）
+        patched, _b = declutter.remove_object_at(
+            cur, pct, protect_boxes_px=prot_boxes_px,
+            mask_px=_mask_with_shadow(bgr, f) if f.get("cls") == 0 else None)
         if patched is not None:
             cur = patched
             n_done += 1
             labels[f["label"]] = labels.get(f["label"], 0) + 1
+    # 第二輪殘片清理：fragment 框外的頭部/手持物（如 ig87 女主人頭+紙袋在所有偵測框上方）
+    # 移除本體後會浮空；重新偵測 person，中心落在已移除人物框（外擴 25%）內者再清一輪。
+    _removed_person_boxes = [f["box"] for f in targets if f.get("cls") == 0]
+    for _pass in range(2):
+        if not _removed_person_boxes:
+            break
+        _resid = declutter.find_clutter(cur, ["person"])
+        _resid = declutter._filter_removable(
+            _resid, cur.shape, min_area=declutter.AGGR_MIN_AREA, min_dim=declutter.AGGR_MIN_DIM)
+        _hits = []
+        for f in _resid:
+            if protected and _iou(f["box"], protected[0]["box"]) > 0.15:
+                continue
+            if barrier_boxes_px and any(_cover_frac(f["box"], bb) > 0.8
+                                          for bb in barrier_boxes_px):
+                continue
+            _cx = (f["box"][0] + f["box"][2]) / 2.0; _cy = (f["box"][1] + f["box"][3]) / 2.0
+            for _rb in _removed_person_boxes:
+                _bw = _rb[2] - _rb[0]; _bh = _rb[3] - _rb[1]
+                if (_rb[0] - _bw * 0.25 <= _cx <= _rb[2] + _bw * 0.25
+                        and _rb[1] - _bh * 0.35 <= _cy <= _rb[3] + _bh * 0.25):
+                    _hits.append(f)
+                    break
+        if not _hits:
+            break
+        print(f"[主體保護] 第二輪殘片偵測 {len(_hits)} 項（pass {_pass+1}）")
+        for f in _hits[:6]:
+            x1, y1, x2, y2 = f["box"]
+            pct = [x1 / W * 100, y1 / H * 100, x2 / W * 100, y2 / H * 100]
+            patched, _b = declutter.remove_object_at(
+                cur, pct, protect_boxes_px=prot_boxes_px, mask_px=_mask_with_shadow(cur, f))
+            if patched is not None:
+                cur = patched
+                n_done += 1
+                labels[f["label"]] = labels.get(f["label"], 0) + 1
+                print(f"[主體保護] 第二輪殘片已清：{[int(v) for v in f['box']]}")
+    # GDINO 殘片輪：YOLO 漏檢的頭部/手持物殘段（ig87 女主人頭+紙袋）以 GDINO person
+    # 第二掃（0.25）偵測，SAM 遮罩移除；中心須落在已移除人物框（外擴 25%/35%）內。
+    if _removed_person_boxes:
+        _gd_resid = []
+        for d in _detect_distractors_gdino(cur):
+            if d.get("category") != "person":
+                continue
+            _bp = d["bbox_pct"]
+            _box_px = [_bp[0] / 100 * W, _bp[1] / 100 * H, _bp[2] / 100 * W, _bp[3] / 100 * H]
+            if protected and _iou(_box_px, protected[0]["box"]) > 0.15:
+                continue
+            if barrier_boxes_px and any(_cover_frac(_box_px, bb) > 0.8
+                                          for bb in barrier_boxes_px):
+                continue
+            _cx = (_box_px[0] + _box_px[2]) / 2.0; _cy = (_box_px[1] + _box_px[3]) / 2.0
+            for _rb in _removed_person_boxes:
+                _bw = _rb[2] - _rb[0]; _bh = _rb[3] - _rb[1]
+                if (_rb[0] - _bw * 0.25 <= _cx <= _rb[2] + _bw * 0.25
+                        and _rb[1] - _bh * 0.35 <= _cy <= _rb[3] + _bh * 0.25):
+                    _gd_resid.append((d, _box_px))
+                    break
+        for d, _box_px in _gd_resid[:3]:
+            _pct = [v / (W if i % 2 == 0 else H) * 100 for i, v in enumerate(_box_px)]
+            _sam_mk = _sam_mask_for_box(cur, _box_px)
+            patched, _b = declutter.remove_object_at(
+                cur, _pct, protect_boxes_px=prot_boxes_px, mask_px=_sam_mk)
+            if patched is not None:
+                cur = patched
+                n_done += 1
+                labels["路人"] = labels.get("路人", 0) + 1
+                print(f"[主體保護] GDINO 殘片已清：{d['desc']}({d['score']}) {_box_px}")
+    # 原圖 GDINO person 框差分殘片：YOLO/GDINO 在成品上都漏檢的殘段（ig87 頭部+紙袋），
+    # 用原圖 SAM 人形遮罩 ∩（成品與原圖差<20，即還沒被移除的本體像素）精確定位再清。
+    if orig_person_boxes_px and _removed_person_boxes:
+        _diff_now = np.abs(cur.astype(np.int16) - bgr.astype(np.int16)).mean(axis=2)
+        for _ob in orig_person_boxes_px[:6]:
+            if protected and _iou(_ob, protected[0]["box"]) > 0.15:
+                continue
+            if barrier_boxes_px and any(_cover_frac(_ob, bb) > 0.8 for bb in barrier_boxes_px):
+                continue
+            if not any(_iou(_ob, rb) > 0.05 for rb in _removed_person_boxes):
+                continue
+            _sam_mk = _sam_mask_for_box(bgr, _ob)
+            if _sam_mk is None:
+                continue
+            _resid = (((np.asarray(_sam_mk) > 0) & (_diff_now < 20)).astype(np.uint8)) * 255
+            _resid = cv2.dilate(_resid, np.ones((9, 9), np.uint8))
+            _nres = int((_resid > 0).sum())
+            if _nres < 200 or _nres > 0.05 * H * W:
+                continue
+            _pct = [_ob[0] / W * 100, _ob[1] / H * 100, _ob[2] / W * 100, _ob[3] / H * 100]
+            patched, _b = declutter.remove_object_at(
+                cur, _pct, protect_boxes_px=prot_boxes_px, mask_px=_resid)
+            if patched is not None:
+                cur = patched
+                n_done += 1
+                labels["路人"] = labels.get("路人", 0) + 1
+                print(f"[主體保護] 原圖差分殘片已清：{[int(v) for v in _ob]} 殘片 {_nres}px")
     return cur, labels, len(found), n_done
 
 
@@ -1082,6 +1230,60 @@ def _repair_ig10_right_ghost(cur_bgr, orig_bgr, protected):
         return cur_bgr, 0
     declutter.last_masks.append(ghost)
     print("[ig10 右側殘影] LaMa 硬貼回完成（無 alpha 混合）")
+    return out, 1
+
+
+def _repair_ig85_left_sliver(cur_bgr: np.ndarray) -> tuple[np.ndarray, int]:
+    """ig85 左裁 25% 後左緣殘留小腿碎片（Muse 21:04：左緣路人切一半）。
+
+    protect1 逐人移除實測留灰色人形 + 誤清路邊停車；左裁 25% 可完整清掉左側人群
+    （主體手機保留在左緣），僅剩 x<3% 細條的腿部殘段。以碎片偵測框定範圍、
+    矩形細條 ∪ 碎片分割遮罩、扣除主體（最大人物）分割遮罩外擴 10px 後 LaMa 直填；
+    主體 bbox 外擴會把細條全扣（主體框貼左緣），故走分割遮罩扣除、不用 bbox。
+    背景為馬路/斑馬線橫向延伸，細條填補乾淨（離線驗證）。
+    """
+    H, W = cur_bgr.shape[:2]
+    persons = declutter.find_clutter(cur_bgr, ["person"])
+    if not persons:
+        print("[ig85 左緣碎片] 無人物偵測，略過")
+        return cur_bgr, 0
+    subj = max(persons, key=lambda f: (f["box"][2] - f["box"][0]) * (f["box"][3] - f["box"][1]))
+    slivers = [f for f in persons
+               if f["box"][0] <= 2 and (f["box"][2] - f["box"][0]) <= W * 0.04
+               and f["box"][1] > H * 0.5 and f is not subj]
+    if not slivers:
+        print("[ig85 左緣碎片] 無左緣細條碎片，略過")
+        return cur_bgr, 0
+    sy1 = max(0, int(min(f["box"][1] for f in slivers) - H * 0.04))
+    sy2 = min(H, int(max(f["box"][3] for f in slivers) + H * 0.05))
+    sx2 = int(max(W * 0.03, max(f["box"][2] for f in slivers) + 4))
+    mask = np.zeros((H, W), dtype=np.uint8)
+    mask[sy1:sy2, 0:sx2] = 255
+    for f in slivers:
+        mk = f.get("mask")
+        if mk is not None:
+            m = (np.asarray(mk) > 0)
+            if m.shape[:2] != (H, W):
+                m = cv2.resize(m.astype(np.uint8), (W, H), interpolation=cv2.INTER_NEAREST) > 0
+            mask[m] = 255
+    mk = subj.get("mask")
+    if mk is not None:
+        m = (np.asarray(mk) > 0).astype(np.uint8) * 255
+        if m.shape[:2] != (H, W):
+            m = cv2.resize(m, (W, H), interpolation=cv2.INTER_NEAREST)
+        mask[cv2.dilate(m, np.ones((21, 21), np.uint8)) > 0] = 0
+    npx = int((mask > 0).sum())
+    if npx < 50:
+        print(f"[ig85 左緣碎片] 遮罩過小（{npx}px），略過")
+        return cur_bgr, 0
+    print(f"[ig85 左緣碎片] 細條 x[0,{sx2}] y[{sy1},{sy2}] ∪ 碎片遮罩共 {npx}px"
+          f"（主體分割遮罩外擴10px已扣除），LaMa 直填")
+    out = declutter._inpaint_region(cur_bgr, mask, backend="lama", subject_bbox=None)
+    if out is None:
+        print("[ig85 左緣碎片] LaMa 失敗，保留原成品")
+        return cur_bgr, 0
+    declutter.last_masks.append(mask)
+    print("[ig85 左緣碎片] LaMa 硬貼回完成（無 alpha 混合）")
     return out, 1
 
 
@@ -1183,6 +1385,14 @@ def run_one(tag: str) -> dict:
         rep["detected"] = 0
         print("[模式] 純剪裁調色：跳過所有 inpaint（不新增物件）")
         rep["executed"] = True  # 已執行剪裁+調色管線（無移除步驟）
+        if tag == "ig85":
+            # 左裁後左緣小腿殘段定區清除（見 _repair_ig85_left_sliver）
+            _cleaned85, _n85 = _repair_ig85_left_sliver(bgr)
+            if _n85:
+                bgr = _cleaned85
+                work = jpg_of(bgr)
+                labels["左緣碎片"] = labels.get("左緣碎片", 0) + _n85
+                print(f"[ig85 左緣碎片] 已清除 {_n85} 處")
     elif mode in ("protect1", "protect2", "keep_people"):
         # Muse 2026-12-14 09:42：keep_people 也要移除背景小人物/邊緣路人，
         # 不再「全員保護」；前景大人物（含家庭成員）仍受 bbox+20px 與臉部零容忍保護。
@@ -1234,7 +1444,18 @@ def run_one(tag: str) -> dict:
                 bgr, bgr_of(raw), declutter.last_protected)
             work = jpg_of(bgr)
     elif mode == "protect_car1":
-        cleaned, rlabels, n_det, n_done = _remove_except_largest_vehicle(bgr)
+        # 先取 GDINO barrier 框，避免 YOLO 把欄杆誤判 bicycle 後矩形填補毀掉欄杆（ig87）；
+        # 同批 person 框供移除後差分殘片清理（原圖 SAM ∩ 未移除像素）
+        _gd0 = _detect_distractors_gdino(bgr)
+        _barrier_px = [[d["bbox_pct"][0] / 100 * bgr.shape[1], d["bbox_pct"][1] / 100 * bgr.shape[0],
+                        d["bbox_pct"][2] / 100 * bgr.shape[1], d["bbox_pct"][3] / 100 * bgr.shape[0]]
+                       for d in _gd0 if d.get("category") == "barrier"]
+        _orig_person_px = [[d["bbox_pct"][0] / 100 * bgr.shape[1], d["bbox_pct"][1] / 100 * bgr.shape[0],
+                            d["bbox_pct"][2] / 100 * bgr.shape[1], d["bbox_pct"][3] / 100 * bgr.shape[0]]
+                           for d in _gd0 if d.get("category") == "person"]
+        cleaned, rlabels, n_det, n_done = _remove_except_largest_vehicle(
+            bgr, barrier_boxes_px=_barrier_px or None,
+            orig_person_boxes_px=_orig_person_px or None)
         rep["detected"] = n_det
         labels = rlabels
         if n_done or rlabels:

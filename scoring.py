@@ -587,7 +587,11 @@ def analyze_crowd_hybrid(image_bytes: bytes, model: str = DEFAULT_MODEL) -> dict
     if _probs:
         _top_code = max(_probs, key=_probs.get)
         out["confidence"] = round(float(_probs[_top_code]), 3)
-        if _probs[_top_code] >= HYBRID_CONF_THRESHOLD:
+        # 規則3路由：分類器判保留但信心未達 0.70 且畫面有大型單一主體（max>=10%）時不直採，
+        # 交 qwen 依「單一主體＋小背景人＝清人」裁決（ig10 驗收修正）
+        _weak_keep_single = (_top_code == "keep" and _probs[_top_code] < 0.70
+                             and float(_ind.get("max_person_ratio", 0)) >= 10)
+        if _probs[_top_code] >= HYBRID_CONF_THRESHOLD and not _weak_keep_single:
             out.update({"verdict": _label[_top_code], "verdict_code": _top_code, "source": _src_name,
                         "reason": f"{'訓練分類器' if _src_name=='trained_classifier' else 'CLIP零樣本分類器'}信心{out['confidence']:.2f}"
                                   f"（清人{_probs['remove']:.2f}/保留{_probs['keep']:.2f}/只調色{_probs['grade_only']:.2f}）"
@@ -598,12 +602,19 @@ def analyze_crowd_hybrid(image_bytes: bytes, model: str = DEFAULT_MODEL) -> dict
     out.update({"qwen_verdict": _q.get("verdict"), "qwen_verdict_code": _q.get("verdict_code"),
                 "qwen_reason": _q.get("reason", "")})
     # 不確定保守保留：qwen 判清人但分類器中等信心偏保留/只調色（衝突）→ 保守保留人群
-    if _q.get("verdict_code") == "remove" and _probs and _probs.get("keep", 0) >= 0.45:
+    # 例外（Muse 驗收規則3）：單一主體（max>=10%）+小背景人、分類器保留信心弱（<0.55）→ 依 qwen 清人清乾淨
+    _rule3_flip = (_probs and _probs.get("keep", 0) < 0.55
+                   and float(_ind.get("max_person_ratio", 0)) >= 10)
+    if _q.get("verdict_code") == "remove" and _probs and _probs.get("keep", 0) >= 0.45 and not _rule3_flip:
         out.update({"verdict": "保留人群", "verdict_code": "keep", "source": "fallback_keep",
                     "reason": f"不確定保守保留：qwen判清人但分類器保留信心{_probs['keep']:.2f}（qwen理由：{_q.get('reason', '')}）"})
     else:
         out.update({"verdict": _q.get("verdict", "保留人群"), "verdict_code": _q.get("verdict_code", "keep"),
                     "source": "qwen", "reason": _q.get("reason", "")})
+        # Muse 驗收規則2：煙火/夜景主體保護——主體為煙火時遮罩不得覆蓋主體光源，改只調色
+        if out["verdict_code"] == "remove" and any(k in (_q.get("main_subject") or "") for k in ("煙火", "煙花")):
+            out.update({"verdict": "只調色", "verdict_code": "grade_only",
+                        "reason": out["reason"] + "｜規則2煙火主體保護改只調色（遮罩不得覆蓋光源）"})
     _hybrid_cache[key] = out
     return dict(out)
 

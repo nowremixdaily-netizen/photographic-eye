@@ -157,8 +157,11 @@ NO_CROP = {"ig02", "ig12", "ig48", "ig59", "ig74", "ig79", "ig88"}  # 河岸遠�
 # ig12 夜街：qwen 判主體在畫面下方 57~89% 卻要裁掉上方 19.5%，屬不確定裁切；保守不裁，保留原構圖
 KEEP_LARGE_VEHICLES = {"ig13", "ig85"}  # 捷運站：列車常被誤判成公車，保留大型車輛避免拆掉站體；ig85 路邊停車是街景一部分，清車會留透影鬼影
 MODE = {
+    "ig01": "crop_grade_only",  # Muse 驗收失敗修正：遮罩19.3%大面積鬼影 → 規則1改裁切（HINT下裁20）+調色保留
     "ig02": "crop_grade_only",  # E2E 複驗：混合判斷保留人群（conf0.76），aggressive 清 54 人留右岸塗抹 → 改純調色保人群
+    "ig03": "crop_grade_only",  # Muse 驗收失敗修正：煙火被修壞 → 規則2光源保護，僅裁切（強制L12/B18）+調色，零修補
     "ig04": "crop_grade_only",   # E2E 複驗：混合判斷保留人群（conf0.96），原 lama 清人留走道鬼影 → 改純調色保全員
+    "ig05": "crop_grade_only",  # Muse 驗收失敗修正：車站人群鬼影（遮罩29.5%）→ 規則1改裁切+調色保留
     "ig06": "protect2",
     "ig07": "keep_person",
     "ig08": "crop_grade_only",
@@ -868,6 +871,11 @@ def _collect_protected_people(bgr, keep_all: bool = False):
                   f"（主體={_cj.get('main_subject', '')} 人群~{_cj.get('crowd_ratio_pct', 0)}%"
                   f" 行為={_cj.get('crowd_behavior', '')} 清後變空={_cj.get('removing_would_empty', False)}"
                   f" YOLO指標 n={_ind.get('n', '?')} crowd_ratio={_ind.get('crowd_ratio', '?')}% max={_ind.get('max_person_ratio', '?')}%）")
+            # Muse 驗收規則1：可移除遮罩 >15% 不硬清（密集大遮罩必留鬼影），改保留（裁切+調色由外層處理）
+            if meta["crowd_verdict_code"] == "remove" and _mask_union_ratio(removable, H, W) > 0.15:
+                meta["crowd_verdict"] = "保留人群"
+                meta["crowd_verdict_code"] = "keep"
+                print(f"[密集人群] 規則1：可移除遮罩 {_mask_union_ratio(removable, H, W)*100:.1f}% >15% 不硬清，改保留人群")
             if meta["crowd_verdict_code"] in ("keep", "grade_only"):
                 protected, removable = list(uniq), []
                 meta["dense_ratio"] = 0.0

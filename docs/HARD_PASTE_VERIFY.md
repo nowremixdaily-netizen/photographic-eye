@@ -732,3 +732,9 @@ log：`crowd_judge_v2.log`、`crowd_judgments_v2.json`。
 - 定版：`notify.py` 在 LINE 推播成功後自動 POST 一份【回報】（含時間戳）到 `/admin/feedback`（ADMIN_KEY 取自 .env；NO_ADMIN_POST=1 可停用；文字已以【回報】開頭不重複 POST，避免迴圈）。
 - 驗證：手動 POST 21:40:25 成功（佇列 74→75），15 秒輪詢隨即送達本對話（通道全程通）；改版後 notify.py 實跑驗證自動 POST。
 - 往後每次任務完成：一律經 notify.py 推播（自動 POST 回報），禁止只在本對話畫面顯示完成。
+
+## 87 張均衡樣本驗證（Muse 12-17 21:43，待 Muse 對照標註算準確率）
+- 方法：逐張下載 IG media 圖 → `scoring.analyze_crowd_judgment`（qwen2.5vl:7b＋YOLO11-seg 指標 n/crowd_ratio/max）→ code+verdict+reason 全數 POST 回 /admin/feedback 佇列（#79）。
+- 結果：86/87 成功（Dg1ZJZEAbQi 下載 404 兩次重試皆失敗，貼文已不可用）；保留人群 keep 66、只調色 grade_only 17、清人 remove 3。
+- 原始結果：`docs/crowd87_results.jsonl`（逐張 verdict/reason/indicators）；圖檔與 log 在 TEMP(opencode/crowd87)。
+- 未達 95% 待 Muse 標註對照後依誤判樣本調 prompt 再跑（本輪不宣稱達標、不上線新判斷）。

@@ -436,6 +436,136 @@ def _clip_probs(image_bytes: bytes, ind: dict):
         return None
 
 
+def _clip_image_emb(image_bytes: bytes):
+    """CLIP 圖像 embedding（512 維、L2 正規化）。失敗回 None。v5 模型需圖文聯合 forward。"""
+    got = _get_clip()
+    if got is None:
+        return None
+    try:
+        import torch as _t
+        from PIL import Image as _PI
+        _m, _p, _dev = got
+        _img = _PI.open(io.BytesIO(image_bytes)).convert("RGB")
+        _inp = _p(text=["a photo"], images=_img, return_tensors="pt", padding=True)
+        _inp = {k: v.to(_dev) for k, v in _inp.items() if hasattr(v, "to")}
+        with _t.no_grad():
+            _out = _m(**_inp)
+        _ie = _out.image_embeds / _out.image_embeds.norm(dim=-1, keepdim=True)
+        return _ie[0].float().cpu().numpy()
+    except Exception:
+        return None
+
+
+def _tfidf_tokenize(text: str):
+    """summary TF-IDF token：英文詞＋中英字元 2-3 gram（中文意圖摘要適用）。"""
+    import re as _re
+    from collections import Counter as _Counter
+    _t = (text or "").lower()
+    _toks = _re.findall(r"[a-z0-9]+", _t)
+    _chars = _re.sub(r"\s+", "", _t)
+    for _n in (2, 3):
+        for _i in range(len(_chars) - _n + 1):
+            _toks.append(_chars[_i:_i + _n])
+    return _Counter(_toks)
+
+
+def _tfidf_build(summaries: list, max_features: int = 1500, min_df: int = 2):
+    """從訓練 summaries 建詞彙/idf。回傳 (vocab dict, idf np.array)。"""
+    import numpy as _np
+    from collections import Counter as _Counter
+    _df = _Counter()
+    _docs = [_tfidf_tokenize(s) for s in summaries]
+    for _d in _docs:
+        for _tok in _d:
+            _df[_tok] += 1
+    _vocab = [t for t, c in _df.items() if c >= min_df]
+    _vocab.sort(key=lambda t: -_df[t])
+    _vocab = _vocab[:max_features]
+    _index = {t: i for i, t in enumerate(_vocab)}
+    _N = max(1, len(_docs))
+    _idf = _np.array([__import__("math").log((1 + _N) / (1 + _df[t])) + 1.0 for t in _vocab],
+                     dtype=_np.float32)
+    return _index, _idf
+
+
+def _tfidf_transform(text: str, vocab: dict, idf):
+    import numpy as _np
+    _vec = _np.zeros(len(vocab), dtype=_np.float32)
+    for _tok, _c in _tfidf_tokenize(text).items():
+        if _tok in vocab:
+            _vec[vocab[_tok]] = (1.0 + _np.log(_c)) * idf[vocab[_tok]]
+    _nrm = float(_np.linalg.norm(_vec))
+    return _vec / _nrm if _nrm > 0 else _vec
+
+
+def _feature_assemble(clip_emb, tfidf_vec, ind: dict):
+    """特徵拼接：[CLIP emb ×1.0, TF-IDF ×0.7, YOLO(n/crowd/max)]（訓練/推論共用）。"""
+    import numpy as _np
+    _yolo = _np.array([_np.log1p(max(0, int(ind.get("n", 0)))),
+                       float(ind.get("crowd_ratio", 0)) / 100.0,
+                       float(ind.get("max_person_ratio", 0)) / 100.0], dtype=_np.float32)
+    return _np.concatenate([_np.asarray(clip_emb, dtype=_np.float32),
+                            _np.asarray(tfidf_vec, dtype=_np.float32) * 0.7,
+                            _yolo]).astype(_np.float32)
+
+
+def _summary_text(image_bytes: bytes) -> str:
+    """推論期 summary：qwen 場景判定欄位拼成文字（主體＋干擾物＋是否人物主題）。"""
+    try:
+        _s = analyze_scene(image_bytes) or {}
+        _parts = [str(_s.get("main_subject", ""))]
+        _parts += [str(o) for o in (_s.get("distracting_objects") or [])]
+        if _s.get("is_about_people"):
+            _parts.append("people crowd")
+        return " ".join(p for p in _parts if p).strip()
+    except Exception:
+        return ""
+
+
+_trained_cache: dict = {}
+
+
+def _load_trained():
+    if "v" in _trained_cache:
+        return _trained_cache["v"]
+    _v = None
+    try:
+        import os as _os
+        import torch as _t
+        _path = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "crowd_classifier.pt")
+        if _os.path.exists(_path):
+            _v = _t.load(_path, map_location="cpu", weights_only=False)
+    except Exception:
+        _v = None
+    _trained_cache["v"] = _v
+    return _v
+
+
+def _trained_probs(image_bytes: bytes, ind: dict):
+    """訓練好的 softmax 邏輯回歸分類器（CLIP emb＋summary TF-IDF＋YOLO 特徵）。無權重/失敗回 None。"""
+    _tm = _load_trained()
+    if _tm is None:
+        return None
+    try:
+        import numpy as _np
+        _emb = _clip_image_emb(image_bytes)
+        if _emb is None:
+            return None
+        _summ = _summary_text(image_bytes)
+        _tf = _tfidf_transform(_summ, _tm["vocab"], _np.asarray(_tm["idf"], dtype=_np.float32))
+        _x = _feature_assemble(_emb, _tf, ind)
+        _xs = (_x - _np.asarray(_tm["mean"], dtype=_np.float32)) / _np.asarray(_tm["std"], dtype=_np.float32)
+        _logits = _xs @ _np.asarray(_tm["W"], dtype=_np.float32).T + _np.asarray(_tm["b"], dtype=_np.float32)
+        # 溫度縮放校準：小樣本訓練 logits 過大（機率≈1.0），除以 T 拉回可路由的信心範圍（不改 argmax）
+        _logits = _logits / float(_tm.get("temperature", 6.0))
+        _e = _np.exp(_logits - float(_logits.max()))
+        _pr = _e / _e.sum()
+        _codes = _tm.get("label_order", ["remove", "keep", "grade_only"])
+        return {c: float(_pr[i]) for i, c in enumerate(_codes)}
+    except Exception:
+        return None
+
+
 def analyze_crowd_hybrid(image_bytes: bytes, model: str = DEFAULT_MODEL) -> dict:
     """混合人群判斷：分類器(CLIP+YOLO指標)信心>=0.60直接採用；低信心交 qwen(V3 prompt)；
     qwen 與分類器衝突且分類器有相當信心時保守保留人群。回傳必含 verdict/verdict_code/source。"""
@@ -444,7 +574,13 @@ def analyze_crowd_hybrid(image_bytes: bytes, model: str = DEFAULT_MODEL) -> dict
     if key in _hybrid_cache:
         return dict(_hybrid_cache[key])
     _ind = _crowd_indicators(image_bytes) if image_bytes else {"n": 0, "crowd_ratio": 0.0, "max_person_ratio": 0.0}
-    _probs = _clip_probs(image_bytes, _ind) if image_bytes else None
+    # 第一階段：訓練好的 softmax 分類器優先（CLIP emb＋summary TF-IDF＋YOLO）；
+    # 無權重檔/失敗才退回 CLIP 零樣本（source 註明 trained_classifier / classifier_zs）
+    _probs = _trained_probs(image_bytes, _ind) if image_bytes else None
+    _src_name = "trained_classifier"
+    if _probs is None:
+        _probs = _clip_probs(image_bytes, _ind) if image_bytes else None
+        _src_name = "classifier_zs"
     _label = {"remove": "清人", "keep": "保留人群", "grade_only": "只調色"}
     out = {"indicators": _ind, "classifier_probs": _probs, "source": "fallback_keep",
            "confidence": None}
@@ -452,8 +588,8 @@ def analyze_crowd_hybrid(image_bytes: bytes, model: str = DEFAULT_MODEL) -> dict
         _top_code = max(_probs, key=_probs.get)
         out["confidence"] = round(float(_probs[_top_code]), 3)
         if _probs[_top_code] >= HYBRID_CONF_THRESHOLD:
-            out.update({"verdict": _label[_top_code], "verdict_code": _top_code, "source": "classifier",
-                        "reason": f"CLIP分類器信心{out['confidence']:.2f}"
+            out.update({"verdict": _label[_top_code], "verdict_code": _top_code, "source": _src_name,
+                        "reason": f"{'訓練分類器' if _src_name=='trained_classifier' else 'CLIP零樣本分類器'}信心{out['confidence']:.2f}"
                                   f"（清人{_probs['remove']:.2f}/保留{_probs['keep']:.2f}/只調色{_probs['grade_only']:.2f}）"
                                   f"＋YOLO n={_ind.get('n')} crowd={_ind.get('crowd_ratio')}% max={_ind.get('max_person_ratio')}%"})
             _hybrid_cache[key] = out

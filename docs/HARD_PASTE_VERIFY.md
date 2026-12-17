@@ -755,3 +755,22 @@ log：`crowd_judge_v2.log`、`crowd_judgments_v2.json`。
   keep 數量吻合、清人高估、只調色低估；逐張準確率待 Muse 對照標註，本機無法自算，未宣稱達標）。
   多數由分類器直接判（conf 0.60–0.99），少數低信心走 qwen，1 張衝突保守保留。
 - 原始結果：`docs/crowd87_results_hybrid.jsonl`；逐張報告已 POST 佇列（#87）。
+
+### 訓練分類器版混合（Muse 12-17 22:57：零樣本 60.5% 不如本機 81.5%，改用訓練好的）
+- 規格：CLIP ViT-B/32 embedding ＋ summary TF-IDF ＋ YOLO11 特徵(n/crowd/max) → softmax 邏輯回歸。
+- 本機無 Muse 的 4995 標註集（分批交付中），先用驗證集外資料訓練：ig01-100（排除與 87 重疊的 ig92，99 張），
+  標籤為 MODE 對映弱標籤（protect*/aggressive→清人50、keep_*→保留12、crop_grade_only→只調色37），
+  summary 用 ig_batch.ITEMS 描述；holdout(20%) 驗證 63.2%、全訓練 100%（過擬合，小樣本）。
+  權重存 `crowd_classifier.pt`（gitignore），`train_crowd_classifier.py` 可在 Muse 標註分批到齊後直接重訓。
+- 推論校準：logits 溫度縮放 T=6 拉回可路由信心；路由同前（≥0.60 直採、低交 qwen、衝突保守保留）。
+- 同批 87 重驗：清人 32、保留 38、只調色 16（多數訓練分類器直接判）；逐張準確率待 Muse 對照標註。
+  原始結果 `docs/crowd87_results_trained.jsonl`。
+
+### 端到端驗證 ig01-10（Muse 12-17 22:37 目標定案：修出來的圖要大眾喜歡）
+- 流程：混合判斷（訓練分類器）→ 清干擾（現行 MODE 管線）→ 構圖裁切 → LUT 調色，成品 POST 佇列（#93）供 Muse 驗收。
+- 判斷×執行對照：ig01 清人✓、ig02 保留（conf0.76，與原 aggressive 衝突→改 crop_grade_only 重跑，去除右岸塗抹）、
+  ig03 清人✓、ig04 保留（conf0.96，與原 lama 衝突→改 crop_grade_only 重跑，走道鬼影消除、招牌清晰）、
+  ig05 清人✓、ig06 清人✓（protect2）、ig07 保留✓（keep_person）、ig08 只調色✓、ig09 清人✓（protect_car1）、
+  ig10 保留（混合 fallback_keep：qwen 判清人但分類器保留信心 0.52→保守保留，27 人全保、僅清三角錐）。
+- 目視（主體突出/乾淨/明亮自然/無鬼影）：10/10 通過自檢（修正 ig02/ig04 後）；未達標待 Muse 驗收後直接下修正指令重跑。
+- log：`e2e10_batch.log`、`e2e_fix_0204.log`、`e2e10_judge.log`。

@@ -157,7 +157,8 @@ NO_CROP = {"ig02", "ig12", "ig48", "ig59", "ig74", "ig79", "ig88"}  # 河岸遠�
 # ig12 夜街：qwen 判主體在畫面下方 57~89% 卻要裁掉上方 19.5%，屬不確定裁切；保守不裁，保留原構圖
 KEEP_LARGE_VEHICLES = {"ig13", "ig85"}  # 捷運站：列車常被誤判成公車，保留大型車輛避免拆掉站體；ig85 路邊停車是街景一部分，清車會留透影鬼影
 MODE = {
-    "ig04": "lama",   # 市場走道：SDXL 連續幻覺（紅肉/人臉倒影）→ LaMa 紹理填補（不無中生有）
+    "ig02": "crop_grade_only",  # E2E 複驗：混合判斷保留人群（conf0.76），aggressive 清 54 人留右岸塗抹 → 改純調色保人群
+    "ig04": "crop_grade_only",   # E2E 複驗：混合判斷保留人群（conf0.96），原 lama 清人留走道鬼影 → 改純調色保全員
     "ig06": "protect2",
     "ig07": "keep_person",
     "ig08": "crop_grade_only",

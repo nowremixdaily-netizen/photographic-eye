@@ -354,6 +354,124 @@ def analyze_crowd_judgment(image_bytes: bytes, model: str = DEFAULT_MODEL) -> di
     return dict(out)
 
 
+# --- 混合判斷（Muse 12-17 22:37 Hugh 核准）：本機分類器當底→信心高直接採用→低信心交 qwen→仍不確定保守保留 ---
+# 本機無 Muse 的 4995 張標註集與訓練權重（本機驗證：規則 61-70%、訓練分類器 81.5%），
+# 故第一階段用 CLIP 零樣本三分類（圖文相似度）＋ YOLO11-seg 指標調整，先驗證路由與分佈；
+# Muse 提供訓練資料/權重後可換成訓練好的分類器本體（介面不變）。
+_CLIP_MODEL_ID = "laion/CLIP-ViT-B-32-laion2B-s34B-b79K"
+_clip_cache: dict = {}
+_hybrid_cache: dict = {}
+CLIP_CLASS_TEXTS = {
+    "remove": ["a single clear main subject with distracting passersby in the background",
+               "tourists walking in front of a famous landmark blocking the view",
+               "one person portrait with strangers passing behind"],
+    "keep": ["a dense crowd strolling through a night market, the crowd is the subject",
+             "a long queue of people waiting in line at night",
+             "concert audience watching a performance together"],
+    "grade_only": ["a landscape or building photo with no people",
+                   "a poster or thumbnail graphic with large text",
+                   "abstract light trails photo at night"],
+}
+HYBRID_CONF_THRESHOLD = 0.60  # 分類器信心 >= 此值直接採用，低於才交 qwen
+
+
+def _get_clip():
+    if _clip_cache:
+        return _clip_cache.get("m")
+    try:
+        import torch as _t
+        from transformers import CLIPModel as _CM, CLIPProcessor as _CP
+        _m = _CM.from_pretrained(_CLIP_MODEL_ID)
+        _p = _CP.from_pretrained(_CLIP_MODEL_ID)
+        _dev = "cuda" if _t.cuda.is_available() else "cpu"
+        _m = _m.to(_dev).eval()
+        _clip_cache["m"] = (_m, _p, _dev)
+        return _clip_cache["m"]
+    except Exception:
+        _clip_cache["m"] = None
+        return None
+
+
+def _clip_probs(image_bytes: bytes, ind: dict):
+    """CLIP 零樣本三分類機率（logit = cosine*30 + YOLO 指標調整）。失敗回 None。"""
+    got = _get_clip()
+    if got is None:
+        return None
+    try:
+        import torch as _t
+        import numpy as _np
+        from PIL import Image as _PI
+        _m, _p, _dev = got
+        _img = _PI.open(io.BytesIO(image_bytes)).convert("RGB")
+        _codes = ["remove", "keep", "grade_only"]
+        # transformers v5: get_*_features 回 BaseModelOutput 且單獨餵 pixel_values 會壞；
+        # 改用單次聯合 forward（圖+全部類別文字）取 image_embeds/text_embeds（已投影 512 維）
+        _texts = [t for c in _codes for t in CLIP_CLASS_TEXTS[c]]
+        _inp = _p(text=_texts, images=_img, return_tensors="pt", padding=True)
+        _inp = {k: v.to(_dev) for k, v in _inp.items() if hasattr(v, "to")}
+        with _t.no_grad():
+            _out = _m(**_inp)
+        _ie = _out.image_embeds / _out.image_embeds.norm(dim=-1, keepdim=True)
+        _te = _out.text_embeds / _out.text_embeds.norm(dim=-1, keepdim=True)
+        with _t.no_grad():
+            _sims = (_ie @ _te.T)[0].cpu().numpy()
+        _logits = []
+        for _ci in range(3):
+            _logits.append(float(_sims[_ci * 3:(_ci + 1) * 3].mean()) * 30.0)
+        # YOLO 指標調整（logit 加成）：n=0→只調色；crowd>40→保留；max>15（大型單一主體）→清人；n>=10且crowd>20→保留
+        _n = int(ind.get("n", 0)); _cr = float(ind.get("crowd_ratio", 0)); _mx = float(ind.get("max_person_ratio", 0))
+        if _n == 0:
+            _logits[2] += 1.2; _logits[1] -= 0.8
+        if _cr > 40:
+            _logits[1] += 0.7
+        if _mx > 15:
+            _logits[0] += 0.7; _logits[1] -= 0.7
+        if _n >= 10 and _cr > 20:
+            _logits[1] += 0.5
+        _lg = _np.array(_logits, dtype=_np.float32)
+        _e = _np.exp(_lg - _lg.max())
+        _pr = _e / _e.sum()
+        return {"remove": float(_pr[0]), "keep": float(_pr[1]), "grade_only": float(_pr[2])}
+    except Exception:
+        return None
+
+
+def analyze_crowd_hybrid(image_bytes: bytes, model: str = DEFAULT_MODEL) -> dict:
+    """混合人群判斷：分類器(CLIP+YOLO指標)信心>=0.60直接採用；低信心交 qwen(V3 prompt)；
+    qwen 與分類器衝突且分類器有相當信心時保守保留人群。回傳必含 verdict/verdict_code/source。"""
+    import hashlib
+    key = hashlib.md5(image_bytes or b"").hexdigest()
+    if key in _hybrid_cache:
+        return dict(_hybrid_cache[key])
+    _ind = _crowd_indicators(image_bytes) if image_bytes else {"n": 0, "crowd_ratio": 0.0, "max_person_ratio": 0.0}
+    _probs = _clip_probs(image_bytes, _ind) if image_bytes else None
+    _label = {"remove": "清人", "keep": "保留人群", "grade_only": "只調色"}
+    out = {"indicators": _ind, "classifier_probs": _probs, "source": "fallback_keep",
+           "confidence": None}
+    if _probs:
+        _top_code = max(_probs, key=_probs.get)
+        out["confidence"] = round(float(_probs[_top_code]), 3)
+        if _probs[_top_code] >= HYBRID_CONF_THRESHOLD:
+            out.update({"verdict": _label[_top_code], "verdict_code": _top_code, "source": "classifier",
+                        "reason": f"CLIP分類器信心{out['confidence']:.2f}"
+                                  f"（清人{_probs['remove']:.2f}/保留{_probs['keep']:.2f}/只調色{_probs['grade_only']:.2f}）"
+                                  f"＋YOLO n={_ind.get('n')} crowd={_ind.get('crowd_ratio')}% max={_ind.get('max_person_ratio')}%"})
+            _hybrid_cache[key] = out
+            return dict(out)
+    _q = analyze_crowd_judgment(image_bytes, model)
+    out.update({"qwen_verdict": _q.get("verdict"), "qwen_verdict_code": _q.get("verdict_code"),
+                "qwen_reason": _q.get("reason", "")})
+    # 不確定保守保留：qwen 判清人但分類器中等信心偏保留/只調色（衝突）→ 保守保留人群
+    if _q.get("verdict_code") == "remove" and _probs and _probs.get("keep", 0) >= 0.45:
+        out.update({"verdict": "保留人群", "verdict_code": "keep", "source": "fallback_keep",
+                    "reason": f"不確定保守保留：qwen判清人但分類器保留信心{_probs['keep']:.2f}（qwen理由：{_q.get('reason', '')}）"})
+    else:
+        out.update({"verdict": _q.get("verdict", "保留人群"), "verdict_code": _q.get("verdict_code", "keep"),
+                    "source": "qwen", "reason": _q.get("reason", "")})
+    _hybrid_cache[key] = out
+    return dict(out)
+
+
 VERIFY_PROMPT = """這張照片裡還有任何 person(人)、car(汽車)、bus、truck、bicycle、motorcycle 殘留嗎？
 注意：畫面邊緣只露出一半的車輛或人物也要算！只輸出 JSON：
 {"remaining": ["實際殘留的類型，沒有則空陣列"], "location": "主要殘留位置：左邊/右邊/上面/下面/中間/無", "desc": "20字內繁中描述"}"""

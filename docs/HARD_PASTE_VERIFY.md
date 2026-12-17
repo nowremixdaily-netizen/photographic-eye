@@ -744,3 +744,14 @@ log：`crowd_judge_v2.log`、`crowd_judgments_v2.json`。
 - 程式覆寫新增（註明於 reason）：YOLO n=0 且 qwen 佔比<5%→只調色；有單一主體＋非共同行為＋n>=2 且判保留→清人。
 - 重跑同批 87 張：86 成功，清人 remove 26、保留 keep 42、只調色 grade_only 18，下載失敗 1（Dg1ZJZEAbQi 404）。逐張 code+verdict+reason 已 POST 回佇列（#83），原始結果 `docs/crowd87_results_v3.jsonl`。
 - 準確率待 Muse 對照標註再算，本輪不宣稱達標。
+
+### 混合判斷（Muse 12-17 22:37 Hugh 核准）：分類器當底＋低信心交 qwen
+- 背景：qwen 單獨 V1 43%（keep 27/27、清人 1/29、只調色 9/30）；調 prompt 衝 95% 不現實，改混合。
+- 實作（`scoring.analyze_crowd_hybrid`）：本機無 Muse 的 4995 標註集/訓練權重，底層用 CLIP 零樣本三分類
+  （laion CLIP-ViT-B-32 圖文相似度，每類 3 文本提示）＋ YOLO 指標 logit 調整；信心 ≥0.60 直接採用，
+  低於交 qwen2.5vl（V3 prompt），qwen 判清人但分類器保留信心 ≥0.45（衝突）→ 保守保留人群。
+  `ig_batch` 密集把關改呼叫 hybrid。
+- 同批 87 張驗證結果：86 成功 — 保留 27、清人 48、只調色 11（真實分佈 keep27/remove29/grade30：
+  keep 數量吻合、清人高估、只調色低估；逐張準確率待 Muse 對照標註，本機無法自算，未宣稱達標）。
+  多數由分類器直接判（conf 0.60–0.99），少數低信心走 qwen，1 張衝突保守保留。
+- 原始結果：`docs/crowd87_results_hybrid.jsonl`；逐張報告已 POST 佇列（#87）。

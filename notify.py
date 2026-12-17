@@ -4,6 +4,11 @@
 用法：python notify.py 訊息內容（可多段）
      或：python notify.py --file msg.txt
      或：echo 訊息 | python notify.py
+
+完成回報規則（Muse 12-17 21:39）：每次任務完成必須 POST 回報到 /admin/feedback，
+不能只在自己的畫面顯示完成。本程式在 LINE 推播成功後自動同步 POST 一份
+【回報】到 http://127.0.0.1:8000/admin/feedback（佇列 userId=muse），
+文字本身已以【回報】開頭時不再重複 POST（避免迴圈）；NO_ADMIN_POST=1 可停用。
 """
 import sys
 
@@ -60,4 +65,25 @@ r = requests.post(
     timeout=15,
 )
 print("push:", r.status_code, r.text[:120])
-sys.exit(0 if r.status_code == 200 else 1)
+if r.status_code != 200:
+    sys.exit(1)
+
+# 完成回報同步 POST 到 /admin/feedback（Muse 12-17 21:39 規則）：
+# LINE 推播成功後自動回報一份到佇列（【回報】開頭），Muse 端讀佇列即可收到；失敗不中斷（只印警告）。
+# 文字本身已是【回報】則跳過（避免送達後轉推造成迴圈）；NO_ADMIN_POST=1 可停用。
+import os as _os
+if not text.startswith("【回報】") and _os.environ.get("NO_ADMIN_POST") != "1":
+    _key = env.get("ADMIN_KEY", "")
+    if _key:
+        try:
+            import datetime as _dt
+            _r = requests.post(
+                "http://127.0.0.1:8000/admin/feedback",
+                params={"key": _key},
+                json={"text": f"【回報】{_dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n{text}"},
+                timeout=10,
+            )
+            print("admin-feedback POST:", _r.status_code, _r.text[:120])
+        except Exception as _e:
+            print("admin-feedback POST 失敗（不中斷）:", _e)
+sys.exit(0)

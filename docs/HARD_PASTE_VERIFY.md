@@ -726,3 +726,9 @@ log：`crowd_judge.log`（逐張 qwen 原始判斷）、`crowd_gate_verify.log`�
 - 分段驗證：本輪僅 ig91–100；90 張均衡樣本待 Muse 交付後算準確率，未達 95% 調 prompt 再跑，達標才上線（bot 現行路徑已接線但未宣稱達標）。
 - polling：外部監看自動化 90 秒→15 秒（平台最短間隔 15 秒，5 秒設定被平台拒絕）；提示詞同步改為立刻執行＋執行中進度推播＋完成立刻回報。
 log：`crowd_judge_v2.log`、`crowd_judgments_v2.json`。
+
+## 回報通道規則（Muse 12-17 21:39 診斷後定版）
+- 問題：完成回報只用 notify.py 推 LINE＋本對話顯示，Muse 端（讀 /admin/feedback 佇列）沒收到；成品 mtime 停在 12-16 是因重判只產 TEMP JSON/log、同名覆寫不增檔案數（out_files 維持 289），非未執行。
+- 定版：`notify.py` 在 LINE 推播成功後自動 POST 一份【回報】（含時間戳）到 `/admin/feedback`（ADMIN_KEY 取自 .env；NO_ADMIN_POST=1 可停用；文字已以【回報】開頭不重複 POST，避免迴圈）。
+- 驗證：手動 POST 21:40:25 成功（佇列 74→75），15 秒輪詢隨即送達本對話（通道全程通）；改版後 notify.py 實跑驗證自動 POST。
+- 往後每次任務完成：一律經 notify.py 推播（自動 POST 回報），禁止只在本對話畫面顯示完成。

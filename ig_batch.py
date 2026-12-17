@@ -858,12 +858,15 @@ def _collect_protected_people(bgr, keep_all: bool = False):
             # Hugh 核准人群判準（2026-12-16，取代無條件清人）：先由 qwen 依五項標準判 keep/remove，
             # keep=人群即主題/氛圍，全員保護不移除；remove=有明確主體且人群屬干擾，才走下方分區移除。
             _cj = scoring.analyze_crowd_judgment(jpg_of(bgr))
-            meta["crowd_verdict"] = _cj.get("verdict", "keep")
+            meta["crowd_verdict"] = _cj.get("verdict", "保留人群")
+            meta["crowd_verdict_code"] = _cj.get("verdict_code", "keep")
             meta["crowd_reason"] = _cj.get("reason", "")
-            print(f"[密集人群] qwen 人群判斷={meta['crowd_verdict']}：{_cj.get('reason', '')}"
+            _ind = _cj.get("indicators") or {}
+            print(f"[密集人群] qwen 人群判斷={meta['crowd_verdict']}({meta['crowd_verdict_code']})：{_cj.get('reason', '')}"
                   f"（主體={_cj.get('main_subject', '')} 人群~{_cj.get('crowd_ratio_pct', 0)}%"
-                  f" 行為={_cj.get('crowd_behavior', '')} 清後變空={_cj.get('removing_would_empty', False)}）")
-            if meta["crowd_verdict"] == "keep":
+                  f" 行為={_cj.get('crowd_behavior', '')} 清後變空={_cj.get('removing_would_empty', False)}"
+                  f" YOLO指標 n={_ind.get('n', '?')} crowd_ratio={_ind.get('crowd_ratio', '?')}% max={_ind.get('max_person_ratio', '?')}%）")
+            if meta["crowd_verdict_code"] in ("keep", "grade_only"):
                 protected, removable = list(uniq), []
                 meta["dense_ratio"] = 0.0
                 print(f"[密集人群] 判定保留人群：{n} 人全數保護，不移除")

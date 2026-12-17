@@ -713,3 +713,16 @@ log：`fix5_rerun.log`（分區實跑）、`fix5_final.log`/`fix5_final2.log`（
 
 10/10 keep，無一需要移除；現行出貨版（crop_grade_only＋LUT，91/92/95/96 含底部裁切構圖）與判定一致，未重跑覆寫。
 log：`crowd_judge.log`（逐張 qwen 原始判斷）、`crowd_gate_verify.log`（把關接線驗證）。
+
+## V2 規格複判（Muse 12-17 09:04：三分類＋範例＋YOLO 指標，取代 V1）
+- 本機驗證結論（Muse 轉述）：4995 張標註，規則法 61–70%、分類器 81.5%，到不了 95% → 不再調 YOLO 閾值，改 qwen2.5vl:7b 判斷。
+- `scoring.py`：`CROWD_JUDGE_PROMPT` 改三分類 verdict（清人/保留人群/只調色）＋每類 3 範例＋插畫/海報排除（→只調色）；
+  `_crowd_indicators()` 算 YOLO11-seg 指標（n、crowd_ratio 聯集%、max 最大單人%）注入 prompt；解析失敗保守保留人群；
+  程式硬規則只往保守改（海報→只調色、清後變空/>40%無主體/人山人海文字→保留人群）。
+- `ig_batch` 密集把關改認 verdict_code（keep/grade_only→零移除）：驗證 ig91 n=34 prot=34 rem=0。
+- ig91–100 V2 結果：10/10「保留人群」keep。已知差異（列入 90 張校準修 prompt）：ig94/97 應依海報/大字歸「只調色」，
+  qwen 判保留人群（poster=False）——結果同為不清除，屬分類標籤差異；ig96 qwen 自估佔比 80% 與 YOLO 指標 13.6% 差異大、
+  散場離場判 common_behavior=true 與判準3 後段邊界不同，仍從寬保留；ig97 YOLO n=0（光軌拖影漏檢），指標失效時 qwen 仍判保留。
+- 分段驗證：本輪僅 ig91–100；90 張均衡樣本待 Muse 交付後算準確率，未達 95% 調 prompt 再跑，達標才上線（bot 現行路徑已接線但未宣稱達標）。
+- polling：外部監看自動化 90 秒→15 秒（平台最短間隔 15 秒，5 秒設定被平台拒絕）；提示詞同步改為立刻執行＋執行中進度推播＋完成立刻回報。
+log：`crowd_judge_v2.log`、`crowd_judgments_v2.json`。

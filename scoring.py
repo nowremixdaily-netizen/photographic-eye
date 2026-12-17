@@ -204,60 +204,138 @@ def analyze_scene(image_bytes: bytes, model: str = DEFAULT_MODEL) -> Optional[di
 # 3 人群有共同行為（排隊/逛夜市/看演唱會）=氛圍保留，方向雜亂路過=干擾；
 # 4 清掉後畫面變空（夜市剩空攤位）=不該清；5 圖上文字線索（人山人海）=作者要人群。
 # 總原則：清掉人後照片變更好還是變空？變空不要清。
-CROWD_JUDGE_PROMPT = """你是攝影眼的人群判讀員。先問：這張照片的主體是誰？再依 Hugh 五項判準判斷畫面中的人群該保留還是清除，只輸出 JSON：
+CROWD_JUDGE_PROMPT = """你是攝影眼的人群判讀員。先問：這張照片的主體是誰？再依 Hugh 五項判準判斷人群，輸出 verdict 只能是「清人」「保留人群」「只調色」三選一，只輸出 JSON：
+判準：1 有明確單一主體→主體外的人是干擾；2 人群>40%且無單一主體→人群即主題保留；3 有共同行為（排隊/逛夜市/看演唱會）=氛圍保留，方向雜亂路過=干擾；4 清掉後畫面變空（夜市剩空攤位）=不該清；5 圖上文字線索（人山人海）=作者要人群。總原則：清掉人後照片變更好才清人，變空不清除。
+插畫/海報/縮圖（帶大字、播放符號、設計排版）不做清除判斷，一律「只調色」。
+YOLO11-seg 指標（輔助參考）：{indicators}
+範例：
+【清人】例1 建築主體（東京巨蛋）前散場人潮方向雜亂、擋住入口，清掉後建築完整→清人。例2 人像主體背後路人行走搶戲、與主體無關→清人。例3 車輛主體前行人穿越馬路、方向與主體無關→清人。
+【保留人群】例1 夜市攤位前逛街人群、無單一主體、清掉剩空攤位→保留人群。例2 夜間排隊買小事人龍（共同行為排隊）→保留人群。例3 演唱會台下觀眾共同看表演→保留人群。
+【只調色】例1 帶「人山人海」大字的影片縮圖海報→只調色。例2 光軌拖影的抽象人群夜景→只調色。例3 前景女子用餐特寫、背景用餐人群是氛圍但清除會留空桌椅→只調色。
+輸出 JSON：
 {"main_subject": "主體，10字內繁中（無單一主體填「無（人群即主題）」）",
  "has_single_subject": <true=有明確單一主體（人物/建築/物品）且第一眼可辨；false=沒有>,
  "crowd_ratio_pct": <人群佔畫面比例估計，整數 0-100>,
- "crowd_behavior": "<共同行為：排隊/逛夜市逛街/用餐/看表演演唱會/散場離場/方向雜亂路過/無，填最接近的一項>",
- "common_behavior": <true=人群有共同行為（排隊、逛夜市、逛街、用餐、看表演）；方向雜亂路過=false>,
- "text_clue": "<圖上與人群主題相關的文字，沒有就空字串，例如「人山人海」>",
- "removing_would_empty": <true=把人清掉後畫面會變空（夜市剩空攤位、街道空無一物、照片失去重點）；false=清掉後主體仍完整、畫面更好>,
- "verdict": "<keep 或 remove：依總原則——清掉人後照片變更好=remove；變空=keep；人群>40%且無單一主體=keep；有共同行為=keep；有文字線索=keep；有明確單一主體且人群方向雜亂路過、清後畫面更好=remove>",
- "reason": "<40字內繁中，依五項判準逐項說明判定理由>"}"""
+ "crowd_behavior": "<共同行為：排隊/逛夜市逛街/用餐/看表演演唱會/散場離場/方向雜亂路過/無>",
+ "common_behavior": <true=有共同行為；方向雜亂路過=false>,
+ "text_clue": "<圖上與人群主題相關的文字，沒有就空字串>",
+ "is_poster": <true=插畫/海報/影片縮圖等設計圖；一般照片=false>,
+ "removing_would_empty": <true=清掉人後畫面會變空；false=清後主體仍完整、畫面更好>,
+ "verdict": "<清人 或 保留人群 或 只調色>",
+ "reason": "<50字內繁中，依五項判準說明判定理由>"}"""
 
 _crowd_judge_cache: dict = {}
 
 
+def _crowd_indicators(image_bytes: bytes) -> dict:
+    """YOLO11-seg 人群指標（Muse 22:23 規格）：n 偵測人數、crowd_ratio 聯集遮罩%、max 最大單人佔比%。
+    失敗回全 0（不阻斷 qwen 判斷）。"""
+    try:
+        import cv2 as _cv2
+        import numpy as _np
+        import declutter as _dc
+        from PIL import Image as _PI
+        _img = _PI.open(io.BytesIO(image_bytes)).convert("RGB")
+        _bgr = _dc.cv2_rgb_to_bgr(_np.asarray(_img))
+        _H, _W = _bgr.shape[:2]
+        _found = _dc.find_clutter(_bgr, ["person"])
+        _found = _dc._filter_removable(_found, _bgr.shape, max_ratio=0.75,
+                                        min_area=_dc.AGGR_MIN_AREA, min_dim=_dc.AGGR_MIN_DIM)
+        # 去重：與 ig_batch._collect 相同邏輯（交集/較小框 >0.75 視為同一人）
+        _found.sort(key=lambda f: -((f["box"][2] - f["box"][0]) * (f["box"][3] - f["box"][1])))
+        _uniq = []
+        for _f in _found:
+            _dup = False
+            for _u in _uniq:
+                _a, _b = _f["box"], _u["box"]
+                _ix = max(0.0, min(_a[2], _b[2]) - max(_a[0], _b[0]))
+                _iy = max(0.0, min(_a[3], _b[3]) - max(_a[1], _b[1]))
+                _inter = _ix * _iy
+                _min_area = min((_a[2] - _a[0]) * (_a[3] - _a[1]), (_b[2] - _b[0]) * (_b[3] - _b[1]))
+                if _min_area > 0 and _inter / _min_area > 0.75:
+                    _dup = True
+                    break
+            if not _dup:
+                _uniq.append(_f)
+        _union = _np.zeros((_H, _W), dtype=_np.uint8)
+        _maxr = 0.0
+        for _f in _uniq:
+            _mk = _f.get("mask")
+            if _mk is not None:
+                _m = (_np.asarray(_mk) > 0)
+                if _m.shape[:2] != (_H, _W):
+                    _m = _cv2.resize(_m.astype(_np.uint8), (_W, _H),
+                                     interpolation=_cv2.INTER_NEAREST) > 0
+                _union[_m] = 255
+                _maxr = max(_maxr, float(_m.mean() * 100))
+            else:
+                _x1, _y1, _x2, _y2 = [int(v) for v in _f["box"]]
+                _union[max(0, _y1):max(1, _y2), max(0, _x1):max(1, _x2)] = 255
+                _maxr = max(_maxr, float((max(0, _x2 - _x1) * max(0, _y2 - _y1)) / float(_H * _W) * 100))
+        return {"n": len(_uniq), "crowd_ratio": round(float((_union > 0).mean() * 100), 1),
+                "max_person_ratio": round(_maxr, 1)}
+    except Exception:
+        return {"n": 0, "crowd_ratio": 0.0, "max_person_ratio": 0.0}
+
+
 def analyze_crowd_judgment(image_bytes: bytes, model: str = DEFAULT_MODEL) -> dict:
-    """密集人群保留/清除判定（qwen2.5vl）。回傳必含 verdict（keep/remove）與 reason；失敗保守 keep。
-    程式端硬規則（不全信 qwen）：清後變空→keep；人群>40%且無單一主體→keep；文字線索→keep。"""
+    """密集人群判定（qwen2.5vl:7b + YOLO11-seg 指標，Muse 22:23 規格）。
+    verdict 三分類：清人(remove)／保留人群(keep)／只調色(grade_only)；解析失敗保守保留人群。
+    程式硬規則：清後變空→保留；>40%無單一主體→保留；海報→只調色；人山人海文字→保留（海報除外）。"""
     import hashlib
     key = hashlib.md5(image_bytes or b"").hexdigest()
     if key in _crowd_judge_cache:
         return dict(_crowd_judge_cache[key])
-    data = _ask(image_bytes, CROWD_JUDGE_PROMPT, model) if image_bytes else None
+    _ind = _crowd_indicators(image_bytes) if image_bytes else {"n": 0, "crowd_ratio": 0.0, "max_person_ratio": 0.0}
+    _ind_txt = (f"偵測人數 n={_ind['n']}，人群遮罩佔比 crowd_ratio={_ind['crowd_ratio']}%，"
+                f"最大單人佔比 max={_ind['max_person_ratio']}%")
+    _prompt = CROWD_JUDGE_PROMPT.replace("{indicators}", _ind_txt)
+    data = _ask(image_bytes, _prompt, model) if image_bytes else None
+    _base = {"main_subject": "", "has_single_subject": False, "crowd_ratio_pct": 0,
+             "crowd_behavior": "", "common_behavior": False, "text_clue": "",
+             "is_poster": False, "removing_would_empty": True, "indicators": _ind}
     if not data:
-        out = {"verdict": "keep", "reason": "人群判定失敗（qwen 無回應），保守保留人群",
-               "main_subject": "", "has_single_subject": False, "crowd_ratio_pct": 0,
-               "crowd_behavior": "", "common_behavior": False, "text_clue": "",
-               "removing_would_empty": True}
+        out = {**_base, "verdict": "保留人群", "verdict_code": "keep",
+               "reason": "人群判定失敗（qwen 無回應），保守保留人群"}
         _crowd_judge_cache[key] = out
         return dict(out)
-    verdict = str(data.get("verdict", "keep")).strip().lower()
-    if verdict not in ("keep", "remove"):
-        verdict = "keep"
-    out = {
-        "verdict": verdict,
-        "reason": str(data.get("reason", "")).strip()[:160],
-        "main_subject": str(data.get("main_subject", "")).strip()[:20],
-        "has_single_subject": _as_bool(data.get("has_single_subject"), default=False),
-        "crowd_ratio_pct": _clamp(data.get("crowd_ratio_pct"), default=0),
-        "crowd_behavior": str(data.get("crowd_behavior", "")).strip()[:20],
-        "common_behavior": _as_bool(data.get("common_behavior"), default=False),
-        "text_clue": str(data.get("text_clue", "")).strip()[:30],
-        "removing_would_empty": _as_bool(data.get("removing_would_empty"), default=False),
-    }
-    # 程式端硬規則覆寫（Hugh 判準 2/4/5；qwen 判 remove 但觸發任一條 → 改 keep 並註明）
-    _override = ""
-    if out["removing_would_empty"]:
-        _override = "清後變空（判準4）"
-    elif not out["has_single_subject"] and out["crowd_ratio_pct"] > 40:
-        _override = f"人群{out['crowd_ratio_pct']}%且無單一主體（判準2）"
-    elif out["text_clue"] and any(k in out["text_clue"] for k in ("人山人海", "人潮", "人海")):
-        _override = f"圖上文字線索「{out['text_clue']}」（判準5）"
-    if _override and out["verdict"] == "remove":
-        out["verdict"] = "keep"
-        out["reason"] = (out["reason"] + f"｜程式覆寫改保留：{_override}").strip("｜")[:160]
+    _raw = str(data.get("verdict", "")).strip()
+    if "只調色" in _raw:
+        _code, _label = "grade_only", "只調色"
+    elif "清人" in _raw and "保留" not in _raw:
+        _code, _label = "remove", "清人"
+    elif _raw.lower().startswith("remove"):
+        _code, _label = "remove", "清人"
+    elif _raw.lower().startswith("grade"):
+        _code, _label = "grade_only", "只調色"
+    else:
+        _code, _label = "keep", "保留人群"
+    out = {**_base,
+           "verdict": _label, "verdict_code": _code,
+           "reason": str(data.get("reason", "")).strip()[:160],
+           "main_subject": str(data.get("main_subject", "")).strip()[:20],
+           "has_single_subject": _as_bool(data.get("has_single_subject"), default=False),
+           "crowd_ratio_pct": _clamp(data.get("crowd_ratio_pct"), default=0),
+           "crowd_behavior": str(data.get("crowd_behavior", "")).strip()[:20],
+           "common_behavior": _as_bool(data.get("common_behavior"), default=False),
+           "text_clue": str(data.get("text_clue", "")).strip()[:30],
+           "is_poster": _as_bool(data.get("is_poster"), default=False),
+           "removing_would_empty": _as_bool(data.get("removing_would_empty"), default=False)}
+    # 程式端硬規則覆寫（只把「清人」往保守方向改，絕不把保留改清人）
+    if out["verdict_code"] == "remove":
+        _override = ""
+        if out["is_poster"]:
+            _override, out["verdict"], out["verdict_code"] = "插畫/海報排除", "只調色", "grade_only"
+        elif out["removing_would_empty"]:
+            _override, out["verdict"], out["verdict_code"] = "清後變空（判準4）", "保留人群", "keep"
+        elif not out["has_single_subject"] and out["crowd_ratio_pct"] > 40:
+            _override = f"人群{out['crowd_ratio_pct']}%且無單一主體（判準2）"
+            out["verdict"], out["verdict_code"] = "保留人群", "keep"
+        elif out["text_clue"] and any(k in out["text_clue"] for k in ("人山人海", "人潮", "人海")):
+            _override = f"圖上文字線索「{out['text_clue']}」（判準5）"
+            out["verdict"], out["verdict_code"] = "保留人群", "keep"
+        if _override:
+            out["reason"] = (out["reason"] + f"｜程式覆寫：{_override}").strip("｜")[:160]
     _crowd_judge_cache[key] = out
     return dict(out)
 

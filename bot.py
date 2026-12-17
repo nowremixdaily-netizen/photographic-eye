@@ -805,7 +805,7 @@ async def admin_feedback(request: Request, key: str = ""):
     """Muse 直接下指令：寫入與 LINE 文字完全相同的 feedback 佇列（userId=muse）。
 
     POST /admin/feedback?key=<ADMIN_KEY>  body: {"text": "指令內容"}
-    key 不對回 403。opencode 的 90 秒輪詢讀到後會執行，行為與 LINE 文字一致。
+    key 不對回 403。opencode 的 15 秒輪詢（平台最短間隔；原 90 秒）讀到後會立刻執行並回報進度，行為與 LINE 文字一致。
     """
     if not ADMIN_KEY or not hmac.compare_digest(key, ADMIN_KEY):
         return JSONResponse({"error": "forbidden"}, status_code=403)

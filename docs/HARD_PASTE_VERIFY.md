@@ -738,3 +738,9 @@ log：`crowd_judge_v2.log`、`crowd_judgments_v2.json`。
 - 結果：86/87 成功（Dg1ZJZEAbQi 下載 404 兩次重試皆失敗，貼文已不可用）；保留人群 keep 66、只調色 grade_only 17、清人 remove 3。
 - 原始結果：`docs/crowd87_results.jsonl`（逐張 verdict/reason/indicators）；圖檔與 log 在 TEMP(opencode/crowd87)。
 - 未達 95% 待 Muse 標註對照後依誤判樣本調 prompt 再跑（本輪不宣稱達標、不上線新判斷）。
+
+### V3 調 prompt 重跑（Muse 12-17 22:04：V1 準確率 43%，keep 27/27、清人 1/29、只調色 9/30）
+- Prompt 調整：硬規則 A（有明確單一主體＋背景干擾＝清人，不得用保留氛圍合理化）、清人範例增至 6 例、只調色定義（無人或主體即全部或海報）、保留僅限「共同行為且無單一主體」。
+- 程式覆寫新增（註明於 reason）：YOLO n=0 且 qwen 佔比<5%→只調色；有單一主體＋非共同行為＋n>=2 且判保留→清人。
+- 重跑同批 87 張：86 成功，清人 remove 26、保留 keep 42、只調色 grade_only 18，下載失敗 1（Dg1ZJZEAbQi 404）。逐張 code+verdict+reason 已 POST 回佇列（#83），原始結果 `docs/crowd87_results_v3.jsonl`。
+- 準確率待 Muse 對照標註再算，本輪不宣稱達標。

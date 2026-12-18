@@ -165,6 +165,7 @@ MODE = {
     "ig04": "crop_grade_only",   # E2E 複驗：混合判斷保留人群（conf0.96），原 lama 清人留走道鬼影 → 改純調色保全員
     "ig05": "crop_grade_only",  # Muse 驗收失敗修正：車站人群鬼影（遮罩29.5%）→ 規則1改裁切+調色保留
     "ig38": "crop_grade_only",  # E2E 複驗：混合判只調色，aggressive 清玻璃反光留塊狀修補（遮罩25.4%）→ 純調色保原貌
+    "ig57": "crop_grade_only",  # E2E 複驗：aggressive 清路人/機車留淡矩形修補痕（遮罩14-15%）→ 純調色保留
     "ig06": "protect2",
     "ig07": "keep_person",
     "ig08": "crop_grade_only",

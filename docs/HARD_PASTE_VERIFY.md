@@ -808,6 +808,13 @@ log：`crowd_judge_v2.log`、`crowd_judgments_v2.json`。
 - 目視自檢 10/10：主體突出/乾淨/明亮自然/無鬼影。
 - 逐張報告已 POST 佇列（#114）；log：`e2e4150_batch.log`、`e2e_fix_ig44b.log`、`e2e4150_judge.log`。
 
+### 端到端驗證 ig51–60（Muse 12-18 09:23 續批，驗收 ig41-50 10/10 後）
+- 混合判斷×執行一致：ig51 清人✓、ig52 清人✓、ig53 清人✓、ig54 只調色（無人，aggressive 僅清小物 1.3%）、
+  ig55 保留✓、ig56 只調色✓、ig57 清人（首跑 aggressive 清路人/機車留淡矩形修補痕→改 crop_grade_only 重跑，遮罩0、路人保留自然）、
+  ig58 清人✓（無目標純調色）、ig59 只調色✓、ig60 只調色✓。
+- 目視自檢 10/10：主體突出/乾淨/明亮自然/無鬼影。
+- 逐張報告已 POST 佇列（#118）；log：`e2e5160_batch.log`、`e2e_fix_ig57b.log`、`e2e5160_judge.log`。
+
 ### 端到端驗證 ig31–40（Muse 12-18 00:13 續批，驗收 ig21-30 10/10 後）
 - 混合判斷×執行一致：ig31 保留✓（裁切去前景）、ig32 清人✓、ig33 保留（aggressive 僅清小雜物 2.1%，無人矛盾）、
   ig34 清人✓（無人純調色）、ig35 清人✓、ig36 只調色✓、ig37 清人✓、ig38 只調色（首跑 aggressive 清玻璃留塊狀修補 25.4%

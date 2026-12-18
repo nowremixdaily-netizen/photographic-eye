@@ -822,6 +822,13 @@ log：`crowd_judge_v2.log`、`crowd_judgments_v2.json`。
 - 目視自檢 10/10：主體突出/乾淨/明亮自然/無鬼影（ig106 相框邊框完整、ig109 字幕完整）。
 - 逐張報告已 POST 佇列（#126）；log：`new100_b1_batch.log`、`new100_b1_judge.log`。
 
+### 新100第二批 ig111-120（Muse 12-18 10:42：驗收 ig101-110 9/10，ig110 太陽過曝修正）
+- ig110 修正：`polish_image` 強光偵測（近白 L>235 佔比 >2%）→ 只提陰影不整體拉亮，`_soft_highlights` 膝點 0.82；
+  `apply_scene_lut` 強光時 lift=0、膝點 0.72。量測：太陽亮斑 L>200 由 249,869px 縮至 164,555px（不放大），並改 NO_CROP 全畫面重跑。
+- 第二批執行：全批遮罩 0.0% 純調色＋裁切（ig114 判清人但可移除遮罩 >15% 依規則1不硬清；ig120 首跑左裁切字幕→改 NO_CROP 修正）。
+- 目視自檢 10/10：主體突出/乾淨/明亮自然/無鬼影。
+- 逐張報告已 POST 佇列（#130）；log：`new100_b2_batch.log`、`new100_fix_ig110b.log`、`new100_b2_judge.log`。
+
 ### 端到端驗證 ig61–70（Muse 12-18 09:38 續批，驗收 ig51-60 10/10 後）
 - 混合判斷全數只調色（grade_only）：ig61-67/69/70 訓練分類器直判、ig68 qwen 路徑（n=0，無人群可清主題為車）。
 - 執行：全批遮罩 0.0%（crop_grade_only 為主，ig68 protect_car1 無其他車輛目標）；裁切後主體完整（ig63 右裁20% 裁出三角錐為既有 HINT）。

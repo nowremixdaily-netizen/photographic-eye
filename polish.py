@@ -267,11 +267,10 @@ _LUT_PRESETS = {
 }
 
 
-def _lut_curve(x: np.ndarray, gamma: float, lift: float) -> np.ndarray:
+def _lut_curve(x: np.ndarray, gamma: float, lift: float, knee: float = 0.85) -> np.ndarray:
     y = np.power(np.clip(x, 0.0, 1.0), gamma)
     if lift > 0:
         y = y + lift * (1.0 - y) ** 2
-    knee = 0.85
     y = np.where(y > knee, knee + (y - knee) * 0.55, y)
     return np.clip(y, 0.0, 1.0)
 
@@ -299,12 +298,17 @@ def apply_scene_lut(image_bytes: bytes, strength: float = 0.8) -> tuple[bytes, s
         else:
             name = "陰天清新"
         preset = _LUT_PRESETS[name]
+        # 強光守衛（Muse 驗收 ig110 太陽過曝變大）：近白裁切像素 >2% 時 LUT 不拉亮、
+        # 膝點降至 0.72 壓高光，避免太陽/燈光光暈被曲線推大
+        _hl_frac = float((lab[:, :, 0] > 235).mean())
+        _knee = 0.72 if _hl_frac > 0.02 else 0.85
+        _lift = 0.0 if _hl_frac > 0.02 else preset["lift"]
         x = bgr.astype(np.float64) / 255.0
         graded = np.empty_like(x)
         neutral = sat_mean < 10.0  # 黑白圖：所有通道同曲線，不引入色偏
         for c in range(3):
             g = preset["gamma_bgr"][1] if neutral else preset["gamma_bgr"][c]
-            graded[:, :, c] = _lut_curve(x[:, :, c], g, preset["lift"])
+            graded[:, :, c] = _lut_curve(x[:, :, c], g, _lift, knee=_knee)
         if not neutral and preset["sat"] != 1.0:
             gray = graded.mean(axis=2, keepdims=True)
             graded = np.clip(gray + (graded - gray) * preset["sat"], 0.0, 1.0)
@@ -422,13 +426,17 @@ def polish_image(image_bytes: bytes, feedback: Optional[dict] = None,
         #     現在提亮+vibrance 補償 = 鮮活不灰）
         lab_chk = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)
         lum_mean = float(lab_chk[:, :, 0].mean()) / 255.0
+        # 強光場景（Muse 驗收 ig110：太陽過曝變大）：近白裁切像素 >2% 時不整體拉亮，
+        # 只提陰影＋後段壓高光，避免過曝光暈被提亮放大
+        _hl_frac = float((lab_chk[:, :, 0] > 235).mean())
+        _strong_light = _hl_frac > 0.02
         if "exposure" in weak:
-            if lum_mean < 0.20:
-                bgr = _lift_shadows_only(bgr, strength=st, target=0.36)  # 夜景：只提陰影保高光
+            if lum_mean < 0.20 or _strong_light:
+                bgr = _lift_shadows_only(bgr, strength=st, target=0.36)  # 夜景/強光：只提陰影保高光
             else:
                 bgr = _auto_exposure(bgr, strength=st)  # 目標 0.48 全額
         elif lum_mean < 0.42:
-            if lum_mean < 0.20:
+            if lum_mean < 0.20 or _strong_light:
                 # 夜景（維港夜景過曝修正 2026-12-15）：壓高光保燈光細節，不整體拉亮
                 bgr = _lift_shadows_only(bgr, strength=st, target=0.34)
             else:
@@ -458,8 +466,8 @@ def polish_image(image_bytes: bytes, feedback: Optional[dict] = None,
         if not over_bright:
             bgr = _s_curve(bgr, contrast=0.02 * st)
 
-        # 4.7) 高光柔壓（Muse ig01：天空死白拉回細節；只壓 >0.88 亮部）
-        bgr = _soft_highlights(bgr)
+        # 4.7) 高光柔壓（Muse ig01：天空死白拉回細節；只壓 >0.88 亮部；強光場景膝點降至 0.82 加強壓制）
+        bgr = _soft_highlights(bgr, knee=(0.82 if _strong_light else 0.88))
         # 4.8) 天空壓色：死白低飽和亮部 → 淡藍灰（陰天也要有層次）
         bgr = _sky_tone(bgr)
 

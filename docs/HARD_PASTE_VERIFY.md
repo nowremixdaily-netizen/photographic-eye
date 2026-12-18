@@ -815,6 +815,13 @@ log：`crowd_judge_v2.log`、`crowd_judgments_v2.json`。
 - 目視自檢 10/10：主體突出/乾淨/明亮自然/無鬼影。
 - 逐張報告已 POST 佇列（#118）；log：`e2e5160_batch.log`、`e2e_fix_ig57b.log`、`e2e5160_judge.log`。
 
+### 新100第一批 ig101-110（Muse 12-18 10:35：download_media 新圖，端到端同規則）
+- 下載：`instagram.com/p/<code>/media/?size=l` ×10 全成功，存 out/line_igXXX_orig.jpg；ITEMS/MODE 已註冊（多為 crop_grade_only，ig102 keep_people）。
+- 混合判斷：ig101 清人（qwen，n=1 近乎無人，執行純調色）、ig102/103/105/107/108/109 保留、ig104/106/110 只調色（ig110 fallback_keep）。
+- 執行：全批遮罩 0.0%（純調色＋裁切構圖）；ig109 首跑裁切切到字幕下半 → 改 NO_CROP 全畫面重跑修正。
+- 目視自檢 10/10：主體突出/乾淨/明亮自然/無鬼影（ig106 相框邊框完整、ig109 字幕完整）。
+- 逐張報告已 POST 佇列（#126）；log：`new100_b1_batch.log`、`new100_b1_judge.log`。
+
 ### 端到端驗證 ig61–70（Muse 12-18 09:38 續批，驗收 ig51-60 10/10 後）
 - 混合判斷全數只調色（grade_only）：ig61-67/69/70 訓練分類器直判、ig68 qwen 路徑（n=0，無人群可清主題為車）。
 - 執行：全批遮罩 0.0%（crop_grade_only 為主，ig68 protect_car1 無其他車輛目標）；裁切後主體完整（ig63 右裁20% 裁出三角錐為既有 HINT）。

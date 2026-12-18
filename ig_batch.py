@@ -141,6 +141,7 @@ HINT_CROP = {
 }
 HINT_FORCE_CROP = {
     "ig03": {"bottom": 18.0, "left": 12.0},   # 下裁前景＋左裁切掉左側電線桿；煙火完整保留
+    "ig44": {"left": 20.0},   # 左裁20%裁出左緣女路人與其修補殘塊區（街道縱深主體不受影響）
     # Muse ig31-40 驗收修正：裁掉前景（模糊人群下半身/右側前景傘臂），移除會留鬼影故走裁切
     "ig31": {"right": 25.0, "bottom": 25.0},
     "ig36": {"right": 25.0, "bottom": 25.0},
@@ -170,7 +171,8 @@ MODE = {
     "ig09": "protect_car1",
     "ig10": "protect1",
     # 第二批（2026-12-13 20:13）：有明確單一主體 → protect1；團體/家庭/情侶 → keep_people
-    "ig11": "protect1",  # E2E 複驗：右緣半身路人與主體疊合清不掉 → HINT_FORCE_CROP 右裁12%先裁出再清背景
+    "ig11": "protect1",
+    "ig44": "crop_grade_only",  # E2E 複驗：左緣女路人移除留半透明殘塊 → 改左裁20%（HINT）+純調色（同第五批驗收裁切路線）
     "ig13": "keep_people",
     "ig14": "keep_people",
     "ig16": "crop_grade_only",  # E2E 複驗：混合判保留人群(conf0.999)，keep_people清邊緣人留塗抹(遮罩25%) → 改純調色保全員
@@ -205,7 +207,7 @@ MODE = {
     # ig47 圖卡文字純調色 crop_grade_only；其餘無人物/街景走 aggressive 預設
     "ig42": "protect1",
     "ig43": "keep_people",
-    "ig44": "protect1",
+    "ig44": "crop_grade_only",  # E2E 複驗修正（覆寫上方同名鍵）：左裁20%+純調色，protect1 修補留殘塊棄用
     "ig47": "crop_grade_only",
     "ig48": "crop_grade_only",
     # 第六批直出照（2026-12-15）：車輛主體 → protect_car1 保最大車；多人合照/人群 → keep_people；

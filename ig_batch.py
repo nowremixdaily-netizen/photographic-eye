@@ -151,6 +151,7 @@ HINT_FORCE_CROP = {
     "ig95": {"bottom": 25.0},  # 鹿港老街人潮裁掉前景頭海前排
     "ig96": {"bottom": 25.0},  # 東京巨蛋前散場人群裁掉前景排（批次移除留橫向鬼影帶）
     "ig85": {"left": 25.0},   # 左裁25%清掉左側人群（手機完整保留在左緣）；裁切邊緣小腿殘段由 _repair_ig85_left_sliver 定區清除
+    # ig11 不裁切：右緣女路人與主體疊合（第二批驗收即保留、臉部/輪廓合併阻擋），右裁12%實測反而更像半身出框，已還原不裁
     "ig71": {"left": 25.0, "right": 20.0},  # 夜市雙主體：左右邊緣路人移除留鬼影 → 裁掉兩側邊緣（主體雙人保留）
 }
 NO_CROP = {"ig02", "ig12", "ig48", "ig59", "ig74", "ig79", "ig88"}  # 河岸遠景靠裁切會把人群裁出畫面外（假清除），改全畫面偵測清除；ig48 玻璃塗鴉特寫禁裁（右裁會切到文字）；ig59 長椅三人禁裁（左裁會切到左側長者）
@@ -168,10 +169,10 @@ MODE = {
     "ig09": "protect_car1",
     "ig10": "protect1",
     # 第二批（2026-12-13 20:13）：有明確單一主體 → protect1；團體/家庭/情侶 → keep_people
-    "ig11": "protect1",
+    "ig11": "protect1",  # E2E 複驗：右緣半身路人與主體疊合清不掉 → HINT_FORCE_CROP 右裁12%先裁出再清背景
     "ig13": "keep_people",
     "ig14": "keep_people",
-    "ig16": "keep_people",
+    "ig16": "crop_grade_only",  # E2E 複驗：混合判保留人群(conf0.999)，keep_people清邊緣人留塗抹(遮罩25%) → 改純調色保全員
     "ig18": "keep_people",
     "ig19": "protect1",
     "ig20": "keep_people",
@@ -832,7 +833,8 @@ def _collect_protected_people(bgr, keep_all: bool = False):
             central = (0.25 <= cx <= 0.75) and (0.15 <= cy <= 0.90)
             is_largest = tuple(int(v) for v in f["box"]) == _largest_key
             cover = max([_cover_frac(f["box"], b) for b in big_boxes] or [0.0])
-            if (big and (central or is_largest)) or cover > 0.50:
+            # cover>50% 救援僅限非邊緣偵測（與 _split_fragments 一致）：邊緣路人即使框與主體重疊也要移除（ig11 右緣女路人）
+            if (big and (central or is_largest)) or (cover > 0.50 and not edge):
                 protected.append(f)
                 continue
             if edge:
@@ -981,8 +983,11 @@ def _remove_persons_except_largest(bgr, keep_n, types_extra):
     # 目標不得被「真正的主體」bbox 覆蓋 >50%（邊緣碎片框不算主體，否則會誤擋旁邊路人）
     _subj_boxes = [p["box"] for p in _prot_for_edit
                    if not _person_metrics(p, H, W)[4]]
+    # 邊緣偵測豁免 cover 過濾（ig11 右緣女路人框與主體重疊 64% 曾被此濾掉）：
+    # 移除端有主體分割遮罩外擴40px扣除＋臉部零容忍，不會吃到主體像素
     targets = [f for f in removable
-               if all(_cover_frac(f["box"], pb) <= 0.5 for pb in _subj_boxes)]
+               if _person_metrics(f, H, W)[4]
+               or all(_cover_frac(f["box"], pb) <= 0.5 for pb in _subj_boxes)]
     declutter.last_protected = [{
         "label": p["label"],
         "box_pct": [p["box"][0]/W*100, p["box"][1]/H*100, p["box"][2]/W*100, p["box"][3]/H*100],
@@ -1369,8 +1374,9 @@ def run_one(tag: str) -> dict:
            "detected": 0, "detected_after": 0, "mask_pct": 0.0, "max_block_pct": 0.0,
            "executed": False, "removed": {}, "reason": "", "repairs": 0}
 
-    # 1) 構圖裁切（先裁）；主體保護模式（protect*）不裁切——避免裁到受保護主體
-    if mode.startswith("protect") or mode == "keep_people" or tag in NO_CROP:
+    # 1) 構圖裁切（先裁）；主體保護模式（protect*）預設不裁切——避免裁到受保護主體，
+    # 但有 HINT_FORCE_CROP 的標籤例外（ig11 右緣半身路人：先裁右緣再 protect1 清背景）
+    if (mode.startswith("protect") or mode == "keep_people" or tag in NO_CROP) and tag not in HINT_FORCE_CROP:
         print("[裁切] 不裁切（主體保護/全畫面偵測模式）")
         crop_info = None
     else:

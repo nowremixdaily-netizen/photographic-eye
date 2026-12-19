@@ -579,7 +579,7 @@ def _process_photo_inner(user_id: str, message_id: str) -> dict:
         _log("[出口B] polish_image(work_raw) 回傳 None，保底以目前圖繼續輸出（Muse 第6項查因）")
         base = work_raw
 
-    # 場景 LUT（與批次入口共用 polish.apply_scene_lut：GR/Leica 6LUT 規則選檔、膚色保護、
+    # 場景 LUT（與批次入口共用 polish.apply_scene_lut：Leica 3LUT 規則選檔、膚色保護、
     # 強光@65%／極亮@50%高光守衛；批次管線同一步驟，LINE 先前缺此步）
     try:
         base, _lut_name = polish.apply_scene_lut(base)
@@ -958,7 +958,7 @@ def _batch_valid_id(s: str) -> bool:
 def _batch_run_items(items: list, job_id: str) -> list:
     """批次主體：下載原圖 → 混合判斷定 MODE（清人且可移除遮罩估計≤10%→protect1；
     人群氛圍/大遮罩→crop_grade_only 依規則1；實際遮罩>15%由 run_one 自檢守衛回退）→ ig_batch.run_one 完整管線
-    （裁切/清干擾/調色/GR·Leica LUT）。招牌文字類場景自動 NO_CROP。
+    （裁切/清干擾/調色/Leica LUT）。招牌文字類場景自動 NO_CROP。
     item 可選欄位：lut（強制 LUT，輸出 line_{id}_{lut}_fixed.jpg）、no_crop、force（強制重下載）。
     每張 append 一行 JSONL 到 out/batch_log.jsonl。"""
     import ig_batch
@@ -968,7 +968,7 @@ def _batch_run_items(items: list, job_id: str) -> list:
         item_id = str((item or {}).get("id", "")).strip()
         code = str((item or {}).get("code", "")).strip()
         lut = (item or {}).get("lut") if isinstance(item, dict) else None
-        if lut not in polish.GR_LEICA_LUTS:
+        if lut not in polish.LEICA_LUTS:
             lut = None
         run_tag = f"{item_id}_{lut}" if lut else item_id
         rec = {"ts": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),

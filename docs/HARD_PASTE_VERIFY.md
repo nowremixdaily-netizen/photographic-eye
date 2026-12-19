@@ -863,6 +863,13 @@ log：`crowd_judge_v2.log`、`crowd_judgments_v2.json`。
 - **實測**（直呼 _process_photo_inner，皆 failed=None）：ig217 裁切守衛攔截 R25＋Leica_Modern@65%；ig169 裁切守衛攔截 R25、清人自檢「遮罩18.3%>15%」回退保留原圖、GR_KodakChrome@80%（proc.log 15:16-15:17）。
 - Bot 重啟 2026-12-19 15:13:34，/health ok（quota 142/200）。12/20 不執行新指令已記。
 
+### LUT 預設改 Leica、移除 GR（Muse/Hugh 12-19 15:51 決定）
+- 只留三個 LUT：**Leica_Classic**（日光/街景/人像）、**Leica_Modern**（建築/人像）、**Leica_M9**（夜景），60–80% 強度混合＋膚色保護不變。
+- 移除：`luts/GR_PositiveFilm.cube`、`GR_KodakChrome.cube`、`GR_NaturalNegative.cube` 三檔＋`make_luts.py` 對應 presets＋`polish.apply_scene_lut` 的 GR 選檔分支；`polish.LEICA_LUTS` 為唯一合法清單（`GR_LEICA_LUTS` 僅留相容別名）。強制指定 GR 名稱視為未指定，自動改走 Leica。
+- 選檔對應改版：夜景→Leica_M9；暖陽/日光街景→Leica_Classic；人像（膚色佔比高）/建築/陰天其餘→Leica_Modern。
+- LINE 與批次入口同走 `polish.apply_scene_lut`，改一處兩邊生效。`out/line_ig110/125/133_gr.jpg` 比較成品已刪（決策已定），Leica 版保留。
+- 驗證：重跑 make_luts 只生成 3 檔；GR cube 載入回 None；ig110→Leica_Classic@65%、ig125→Leica_Classic@80%、ig133→Leica_M9@80%、ig161→Leica_Classic@50%。Bot 重啟 2026-12-19 15:52:48，/health ok（quota 143/200）。12/20 不執行新指令已記。
+
 ### 端到端驗證 ig61–70（Muse 12-18 09:38 續批，驗收 ig51-60 10/10 後）
 - 混合判斷全數只調色（grade_only）：ig61-67/69/70 訓練分類器直判、ig68 qwen 路徑（n=0，無人群可清主題為車）。
 - 執行：全批遮罩 0.0%（crop_grade_only 為主，ig68 protect_car1 無其他車輛目標）；裁切後主體完整（ig63 右裁20% 裁出三角錐為既有 HINT）。

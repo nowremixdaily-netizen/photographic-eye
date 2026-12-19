@@ -1,16 +1,12 @@
 # -*- coding: utf-8 -*-
-"""生成 6 個 33^3 .cube LUT（GR 三個 + Leica 三個），存 luts/。
+"""生成 3 個 33^3 .cube LUT（Leica 全系列），存 luts/。
 
-參數來源（Muse 12-18 佇列）：
-- GR_PositiveFilm：Ricoh GR Positive Film，日光街景預設，Sat+3~4／Contrast+3~4／
-  Highlight-2（高光壓縮）／Shadow+4（暗部提升）／WB 偏暖 A7G3 → 飽和+22% 對比+18%。
-- GR_KodakChrome：Kodak Chrome 暖陽。
-- GR_NaturalNegative：陰天/人像，飽和-8% 暗部提亮。
-- Leica_Classic：中調提亮、高光偏暖、對比+12%、飽和+8%（街景人像）。
-- Leica_Modern：中性乾淨、綠色收斂、對比略平（建築）。
+參數來源（Muse 12-18 佇列；12-19 15:51 Muse/Hugh 決定預設改 Leica、移除 GR 全系列）：
+- Leica_Classic：中調提亮、高光偏暖、對比+12%、飽和+8%（日光/街景/人像）。
+- Leica_Modern：中性乾淨、綠色收斂、對比略平（建築/人像）。
 - Leica_M9：紅藍加深變厚、曝光略壓、黑位扎實（夜景）。
 
-執行：python make_luts.py
+執行：python make_luts.py（只生成 Leica 三個；GR 檔已刪除，不再產生）
 """
 from __future__ import annotations
 
@@ -27,18 +23,6 @@ OUT_DIR = Path(__file__).resolve().parent / "luts"
 # black_point 黑位（扎實）；red_blue_boost 紅藍加深倍率；highlight_warm 高光去藍量；
 # green_converge 綠色收斂（G 為最大通道時拉向灰的比例）。
 PRESETS = {
-    "GR_PositiveFilm": dict(gamma=0.98, lift=0.015, contrast=1.18, knee=0.82,
-                            knee_slope=0.55, sat=1.22, hue_shift=-2.0,
-                            wb=(1.03, 1.00, 0.96), exposure=1.00, black_point=0.0,
-                            red_blue_boost=1.00, highlight_warm=0.0, green_converge=0.0),
-    "GR_KodakChrome": dict(gamma=0.96, lift=0.01, contrast=1.12, knee=0.80,
-                           knee_slope=0.50, sat=1.18, hue_shift=-1.0,
-                           wb=(1.06, 1.00, 0.93), exposure=1.00, black_point=0.0,
-                           red_blue_boost=1.00, highlight_warm=0.0, green_converge=0.0),
-    "GR_NaturalNegative": dict(gamma=0.94, lift=0.05, contrast=1.02, knee=0.88,
-                               knee_slope=0.65, sat=0.92, hue_shift=0.0,
-                               wb=(1.01, 1.00, 0.99), exposure=1.00, black_point=0.0,
-                               red_blue_boost=1.00, highlight_warm=0.0, green_converge=0.0),
     "Leica_Classic": dict(gamma=0.90, lift=0.02, contrast=1.12, knee=0.83,
                           knee_slope=0.55, sat=1.08, hue_shift=0.0,
                           wb=(1.02, 1.00, 0.97), exposure=1.00, black_point=0.0,

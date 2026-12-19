@@ -285,13 +285,13 @@ def _lut_curve(x: np.ndarray, gamma: float, lift: float, knee: float = 0.85) -> 
     return np.clip(y, 0.0, 1.0)
 
 
-# ---------------------------------------------------------------- GR / Leica 6 LUT（Muse 12-18）
-# luts/*.cube 由 make_luts.py 生成（33^3）。規則選檔：夜景 Leica_M9／暖陽 GR_KodakChrome／
-# 日光街景 GR_PositiveFilm 或 Leica_Classic／人像 Leica_Modern 或 GR_NaturalNegative／陰天 GR_NaturalNegative。
-# 以 60–80% 強度與原圖混合、膚色保護（既有 _skin_mask 降混合）；強光（近白 >2%）時膝點壓縮＋強度上限 65%。
+# ---------------------------------------------------------------- Leica 3 LUT（Muse/Hugh 12-19 15:51 決定：預設改 Leica，移除 GR 全系列選用與檔案）
+# luts/*.cube 由 make_luts.py 生成（33^3），只留三個：Leica_Classic（日光/街景/人像）、
+# Leica_Modern（建築/人像）、Leica_M9（夜景）。以 60–80% 強度與原圖混合、膚色保護
+# （既有 _skin_mask 降混合）；強光（近白 >2%）時膝點壓縮＋強度上限 65%，極亮 >8% 上限 50%。
 _LUT_DIR = Path(__file__).resolve().parent / "luts"
-GR_LEICA_LUTS = ["GR_PositiveFilm", "GR_KodakChrome", "GR_NaturalNegative",
-                 "Leica_Classic", "Leica_Modern", "Leica_M9"]
+LEICA_LUTS = ["Leica_Classic", "Leica_Modern", "Leica_M9"]
+GR_LEICA_LUTS = LEICA_LUTS  # 相容別名（批次入口驗證強制 LUT 用；GR 名稱已不再合法）
 _CUBE_CACHE: dict = {}
 
 
@@ -369,25 +369,23 @@ def apply_scene_lut(image_bytes: bytes, strength: float = 0.8, lut_name: Optiona
             _skin_frac = float(_skin_mask(bgr).mean())
         except Exception:
             _skin_frac = 0.0
-        # GR/Leica 6 LUT 規則選檔（Muse 12-18）：夜景→Leica_M9；暖陽→GR_KodakChrome；
-        # 人像（膚色佔比高）→Leica_Modern；日光街景→GR_PositiveFilm 或 Leica_Classic（高飽和）；
-        # 陰天/其餘→GR_NaturalNegative。lut_name 指定合法檔名時強制套用。
-        if lut_name and lut_name in GR_LEICA_LUTS:
+        # Leica 3 LUT 規則選檔（Muse/Hugh 12-19 決定，GR 已全數移除）：夜景→Leica_M9；
+        # 日光/街景/暖陽→Leica_Classic；建築/人像（膚色佔比高）→Leica_Modern；
+        # 陰天/其餘→Leica_Modern。lut_name 指定合法 Leica 檔名時強制套用（GR 名稱視為未指定走自動）。
+        if lut_name and lut_name in LEICA_LUTS:
             _cube_name = lut_name
         elif _is_night:
             _cube_name = "Leica_M9"
         elif _neutral_pre:
             _cube_name = "Leica_Modern"
         elif warm > 18:
-            _cube_name = "GR_KodakChrome"
+            _cube_name = "Leica_Classic"
         elif _skin_frac > 0.06:
             _cube_name = "Leica_Modern"
-        elif lum > 0.34 and sat_mean > 55:
-            _cube_name = "Leica_Classic"
         elif lum > 0.34:
-            _cube_name = "GR_PositiveFilm"
+            _cube_name = "Leica_Classic"
         else:
-            _cube_name = "GR_NaturalNegative"
+            _cube_name = "Leica_Modern"
         _cube = _load_cube(_cube_name)
         if _cube is not None:
             try:

@@ -851,6 +851,12 @@ log：`crowd_judge_v2.log`、`crowd_judgments_v2.json`。
 - 三張失敗比較版（GR 與 Leica 各一）：ig110 GR_PositiveFilm/Leica_Classic（皆 @65% 強光守衛）、ig125 GR_KodakChrome/Leica_Classic（protect1、遮罩0、GANGNAM 字保全）、ig133 GR_NaturalNegative/Leica_M9。成品皆在 out/，量測與逐張紀錄見 `out/batch_log.jsonl`。
 - Bot 重啟：2026-12-19 11:28:50，/health ok declutter_ready=true（out_files 401，quota 140/200）。待機：之後批次由 Muse 直接呼叫 /admin/batch。
 
+### ig201-300 驗收失敗模式修復（Muse 12-19 14:03：92/100，不重跑整批）
+1. **裁切邊界守衛** `_crop_edge_forbidden_sides`（ig_batch.run_one 裁切前）：YOLO 人框＋GDINO 招牌/文字框，任一框跨越裁切線或伸入裁切帶（2% 緩衝）→ 禁止該側裁切並於報告標註。單測：ig217/245/199 的 R、ig184 的 L+B、ig188 的 R 全數攔截 PASS。
+2. **清人自檢回退** `_removal_selfcheck_failed`（調色前）：遮罩聯集 >15%（ig169 24.8%/224/258/282/291 同型）、修補區均勻灰塊（低紋理低飽和均勻區佔圖 >1.5% 且佔遮罩 >20%，ig269=3.2%）或殘影人形（人框與遮罩重疊 >50%）→ 放棄清人、回退裁切後原圖純調色，報告新增「清人回退守衛」欄。單測 ig269/ig169 攔截、ig26 良品放行 PASS。入口 protect1 門檻由可移除估計 15% 收緊至 10%（box 估計恆低於 SAM 實際遮罩）。
+3. **高光分級保護**（ig161 演唱會/招牌，原圖近白佔比 19.8%）：極亮 >8% 時 LUT 膝點改 0.90/斜率 0.7＋強度上限 50%、polish 柔壓膝點回 0.88，保留高光階調不洗灰；2–8% 維持膝點 0.78＋@65%（ig110 單測仍 @65% PASS，ig161 單測 @50% PASS）。
+- 驗證：py_compile OK＋守衛單測全 PASS（test_guards.py，未重跑整批）。Bot 重啟 2026-12-19 14:05:58，/health ok（out_files 699，quota 141/200）。註：Muse 明示 12/20 不執行新指令。
+
 ### 端到端驗證 ig61–70（Muse 12-18 09:38 續批，驗收 ig51-60 10/10 後）
 - 混合判斷全數只調色（grade_only）：ig61-67/69/70 訓練分類器直判、ig68 qwen 路徑（n=0，無人群可清主題為車）。
 - 執行：全批遮罩 0.0%（crop_grade_only 為主，ig68 protect_car1 無其他車輛目標）；裁切後主體完整（ig63 右裁20% 裁出三角錐為既有 HINT）。

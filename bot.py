@@ -899,8 +899,8 @@ def _batch_valid_id(s: str) -> bool:
 
 
 def _batch_run_items(items: list, job_id: str) -> list:
-    """批次主體：下載原圖 → 混合判斷定 MODE（清人且可移除遮罩≤15%→protect1；
-    人群氛圍/大遮罩>15%→crop_grade_only 依規則1）→ ig_batch.run_one 完整管線
+    """批次主體：下載原圖 → 混合判斷定 MODE（清人且可移除遮罩估計≤10%→protect1；
+    人群氛圍/大遮罩→crop_grade_only 依規則1；實際遮罩>15%由 run_one 自檢守衛回退）→ ig_batch.run_one 完整管線
     （裁切/清干擾/調色/GR·Leica LUT）。招牌文字類場景自動 NO_CROP。
     item 可選欄位：lut（強制 LUT，輸出 line_{id}_{lut}_fixed.jpg）、no_crop、force（強制重下載）。
     每張 append 一行 JSONL 到 out/batch_log.jsonl。"""
@@ -952,12 +952,12 @@ def _batch_run_items(items: list, job_id: str) -> list:
             removable = max(0.0, crowd - mx)
             vcode = j.get("verdict_code") or ""
             mode_reason = ""
-            if vcode == "remove" and removable <= 15.0 and n >= 2:
-                mode = "protect1"  # 單一主體＋小背景人：清背景、主體保護
+            if vcode == "remove" and removable <= 10.0 and n >= 2:
+                mode = "protect1"  # 單一主體＋小背景人：清背景、主體保護（box估計恆低於SAM實際遮罩，門檻10%留緩衝；Muse驗收ig201-300殘影教訓）
             else:
                 mode = "crop_grade_only"
                 if vcode == "remove":
-                    mode_reason = f"判清人但可移除遮罩約{removable:.1f}%>15%依規則1不硬清改裁切調色"
+                    mode_reason = f"判清人但可移除遮罩估計約{removable:.1f}%>10%（實際遮罩常更高）依規則1不硬清改裁切調色"
             ig_batch.MODE[run_tag] = mode
             ig_batch.ITEMS[run_tag] = f"batch({code})"
             if lut:

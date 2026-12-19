@@ -397,7 +397,11 @@ def apply_scene_lut(image_bytes: bytes, strength: float = 0.8, lut_name: Optiona
                     _g = _graded.mean(axis=2, keepdims=True)
                     _graded = np.repeat(_g, 3, axis=2)
                 _s_eff = float(np.clip(strength, 0.0, 0.8))
-                if _hl_pre > 0.02:  # 強光守衛：膝點壓縮高光＋強度上限 65%（ig110 太陽不放大）
+                if _hl_pre > 0.08:  # 極亮場景（ig161 演唱會/招牌高光洗白修正）：大面積近白時強壓縮會洗成灰白、階調盡失
+                    # → 僅溫和膝點（0.90/斜率0.7）＋強度上限 50%，保留原圖高光階調；2% 強光守衛不觸發其上
+                    _graded = np.where(_graded > 0.90, 0.90 + (_graded - 0.90) * 0.7, _graded)
+                    _s_eff = min(_s_eff, 0.5)
+                elif _hl_pre > 0.02:  # 強光守衛：膝點壓縮高光＋強度上限 65%（ig110 太陽不放大）
                     _graded = np.where(_graded > 0.78, 0.78 + (_graded - 0.78) * 0.5, _graded)
                     _s_eff = min(_s_eff, 0.65)
                 _sk = cv2.GaussianBlur(_skin_mask(bgr).astype(np.float32), (0, 0), 2)[:, :, None]
@@ -585,8 +589,9 @@ def polish_image(image_bytes: bytes, feedback: Optional[dict] = None,
         if not over_bright:
             bgr = _s_curve(bgr, contrast=0.02 * st)
 
-        # 4.7) 高光柔壓（Muse ig01：天空死白拉回細節；只壓 >0.88 亮部；強光場景膝點降至 0.82 加強壓制）
-        bgr = _soft_highlights(bgr, knee=(0.82 if _strong_light else 0.88))
+        # 4.7) 高光柔壓（Muse ig01：天空死白拉回細節；只壓 >0.88 亮部；強光 2–8% 膝點 0.82，
+        # 極亮 >8%（ig161 演唱會/招牌）只用預設 0.88——大面積近白再強壓只會洗成灰白失階調）
+        bgr = _soft_highlights(bgr, knee=(0.82 if (_strong_light and _hl_frac <= 0.08) else 0.88))
         # 4.8) 天空壓色：死白低飽和亮部 → 淡藍灰（陰天也要有層次）
         bgr = _sky_tone(bgr)
 

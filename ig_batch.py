@@ -1473,6 +1473,113 @@ def _wire_remove(bgr: np.ndarray) -> tuple[np.ndarray, int]:
     return (out if out is not None else bgr), n_seg
 
 
+def _crop_edge_forbidden_sides(bgr, crop):
+    """裁切邊界保護（Muse 驗收 ig201-300=92/100 失敗模式1）：人/招牌文字框若跨越裁切線
+    或伸入裁切帶，該側禁止裁切（合照邊緣人 ig217/245/199、文字 ig184/188 常被裁掉）。
+
+    crop: {'left','top','right','bottom'} 百分比，只評已提議裁切的側。回傳禁止側集合。
+    判定：左裁 L 要求框左界 > L+2 才放行（框跨線 x1≤L+2 即禁）；右/下由對稱邊界判。
+    """
+    H, W = bgr.shape[:2]
+    boxes = []  # (x1%, y1%, x2%, y2%)
+    try:
+        for f in declutter.find_clutter(bgr, ["person"]) or []:
+            x1, y1, x2, y2 = [float(v) for v in f["box"]]
+            boxes.append((x1 / W * 100.0, y1 / H * 100.0, x2 / W * 100.0, y2 / H * 100.0))
+    except Exception as e:
+        print(f"[裁切守衛] 人框偵測略過（{e}）")
+    try:
+        got = _get_gdino()
+        if got is not None:
+            processor, model, device = got
+            import torch
+            pil = Image.fromarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+            inputs = processor(images=pil, text="signboard . banner . advertisement sign . text sign",
+                               return_tensors="pt")
+            inputs = {k: (v.to(device) if hasattr(v, "to") else v) for k, v in inputs.items()}
+            with torch.no_grad():
+                outputs = model(**inputs)
+            post = processor.post_process_grounded_object_detection
+            try:
+                res = post(outputs, inputs["input_ids"], threshold=0.25,
+                           text_threshold=0.2, target_sizes=[(H, W)])[0]
+            except TypeError:
+                res = post(outputs, threshold=0.25, text_threshold=0.2,
+                           target_sizes=[(H, W)])[0]
+            for score, box in zip(res.get("scores", []), res.get("boxes", [])):
+                if float(score) < 0.30:
+                    continue
+                x1, y1, x2, y2 = [float(v) for v in box.tolist()]
+                pct = (x1 / W * 100.0, y1 / H * 100.0, x2 / W * 100.0, y2 / H * 100.0)
+                if (pct[2] - pct[0]) > 85.0 and (pct[3] - pct[1]) > 85.0:
+                    continue  # 全畫面誤判框忽略
+                boxes.append(pct)
+    except Exception as e:
+        print(f"[裁切守衛] 招牌/文字偵測略過（{type(e).__name__}: {e}）")
+    L = float((crop or {}).get("left", 0) or 0)
+    T = float((crop or {}).get("top", 0) or 0)
+    R = float((crop or {}).get("right", 0) or 0)
+    B = float((crop or {}).get("bottom", 0) or 0)
+    M = 2.0  # 貼邊緩衝 %
+    forb = set()
+    for (x1, y1, x2, y2) in boxes:
+        if L > 0 and x1 <= L + M:
+            forb.add("L")
+        if T > 0 and y1 <= T + M:
+            forb.add("T")
+        if R > 0 and x2 >= (100.0 - R) - M:
+            forb.add("R")
+        if B > 0 and y2 >= (100.0 - B) - M:
+            forb.add("B")
+    return forb
+
+
+def _removal_selfcheck_failed(cur_bgr, union_mask):
+    """清人自檢守衛（Muse 驗收 ig201-300 失敗模式2/3）：回 (failed, 原因)。
+
+    union_mask: 與 cur_bgr 同尺寸 uint8（0/255）。攔截條件：
+    1) 遮罩聯集 >15%（ig169/224/258/282/291 殘影群）；
+    2) 修補區大面積均勻灰塊（低紋理＋低飽和＋通道spread小，佔圖>1.5% 且佔遮罩>20%，ig269）；
+    3) 移除區仍偵測到人形且人框與遮罩重疊>50%（半透明殘影）。
+    """
+    if cur_bgr is None or union_mask is None:
+        return False, ""
+    tot = float(cur_bgr.shape[0] * cur_bgr.shape[1])
+    sel = union_mask > 0
+    pct = float(sel.mean() * 100.0)
+    if pct > 15.0:
+        return True, f"遮罩{pct:.1f}%>15%"
+    if not sel.any():
+        return False, ""
+    try:
+        gray = cv2.cvtColor(cur_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        blur = cv2.GaussianBlur(gray, (0, 0), 4)
+        spread = cur_bgr.max(axis=2).astype(int) - cur_bgr.min(axis=2).astype(int)
+        hsv = cv2.cvtColor(cur_bgr, cv2.COLOR_BGR2HSV)
+        unif = (np.abs(gray - blur) < 6) & (hsv[:, :, 1] < 70) & (spread < 30)
+        f_img = float((unif & sel).mean() * 100.0)
+        f_mask = float((unif & sel).sum() / max(int(sel.sum()), 1))
+        if f_img > 1.5 and f_mask > 0.20:
+            return True, f"修補區均勻灰塊佔圖{f_img:.1f}%"
+    except Exception:
+        pass
+    try:
+        for f in declutter.find_clutter(cur_bgr, ["person"]) or []:
+            x1, y1, x2, y2 = [int(round(float(v))) for v in f["box"]]
+            H, W = cur_bgr.shape[:2]
+            x1, y1 = max(0, x1), max(0, y1)
+            x2, y2 = min(W, x2), min(H, y2)
+            area = max(0, x2 - x1) * max(0, y2 - y1)
+            if area < tot * 0.005:
+                continue
+            ov = float(sel[y1:y2, x1:x2].sum()) / float(area)
+            if ov > 0.5:
+                return True, f"移除區仍偵測人形(框與遮罩重疊{ov:.0%})"
+    except Exception:
+        pass
+    return False, ""
+
+
 def run_one(tag: str) -> dict:
     print(f"\n{'='*68}\n{tag}（{ITEMS.get(tag, '')}）模式={MODE.get(tag, 'aggressive')}\n{'='*68}", flush=True)
     t_all = time.time()
@@ -1504,8 +1611,25 @@ def run_one(tag: str) -> dict:
         crop_info = _clamp_crop_hint(crop_info, HINT_CROP[tag], force=False)
         print(f"[裁切] 提示覆寫後: {crop_info}")
     if crop_info and crop_info.get("needs_crop"):
+        # 裁切邊界守衛（Muse 驗收 ig201-300）：人/招牌文字貼邊跨裁切線 → 禁止該側裁切
+        try:
+            _c0 = dict(crop_info["crop"])
+            _forb = _crop_edge_forbidden_sides(bgr_of(raw), _c0)
+            rep["crop_guard"] = sorted(_forb)
+            for _side, _key in (("L", "left"), ("T", "top"), ("R", "right"), ("B", "bottom")):
+                if _side in _forb and float(_c0.get(_key, 0) or 0) > 0:
+                    print(f"[裁切守衛] {_side} 側有人/文字貼邊跨裁切線，禁止裁切（原 {_key}={_c0[_key]}%）")
+                    _c0[_key] = 0.0
+            crop_info = dict(crop_info)
+            crop_info["crop"] = _c0
+            crop_info["needs_crop"] = any(float(v or 0) > 0 for v in _c0.values())
+            if _forb:
+                print(f"[裁切守衛] 禁止側: {sorted(_forb)}")
+        except Exception as _e:
+            print(f"[裁切守衛] 略過（{_e}）")
         c = crop_info["crop"]
-        cropped, _px = scoring.apply_crop_pct(bgr_of(raw), c)
+        cropped, _px = (scoring.apply_crop_pct(bgr_of(raw), c)
+                        if crop_info.get("needs_crop") else (None, None))
         if cropped is not None:
             work = jpg_of(cropped)
             rep["crop_sides"] = {"L": c["left"], "T": c["top"], "R": c["right"], "B": c["bottom"]}
@@ -1521,6 +1645,7 @@ def run_one(tag: str) -> dict:
     print(f"[場景] subject={(scene or {}).get('main_subject')} "
           f"is_about_people={is_about} 干擾物={(scene or {}).get('distracting_objects')}")
     bgr = bgr_of(work)
+    bgr_pre_remove = bgr.copy()  # 清人自檢守衛回退用（失敗時還原此幀改純調色）
     types = list(declutter.ALLOW_KEYS)
     aggressive = True
     labels = {}
@@ -1779,6 +1904,32 @@ def run_one(tag: str) -> dict:
             work = jpg_of(_dq_bgr)
         print(f"[GDINO] 已移除={dq_removed}")
 
+    # 清人自檢守衛（Muse 驗收 ig201-300 失敗模式2/3）：遮罩>15%／均勻灰塊／殘影人形
+    # → 放棄本次清人，回退裁切後原圖改走後段純調色（保留人群），並於報告標註。
+    if mode != "crop_grade_only" and declutter.last_masks:
+        try:
+            _cur = bgr_of(work)
+            _fh, _fw = _cur.shape[:2]
+            _union = np.zeros((_fh, _fw), np.uint8)
+            for _m in declutter.last_masks:
+                if _m is None:
+                    continue
+                _union = np.maximum(_union, cv2.resize(_m, (_fw, _fh),
+                                                       interpolation=cv2.INTER_NEAREST))
+            _bad, _why = _removal_selfcheck_failed(_cur, _union)
+            if _bad:
+                print(f"[清人守衛] 自檢失敗（{_why}）→ 回退保留原圖改純調色")
+                work = jpg_of(bgr_pre_remove)
+                bgr = bgr_pre_remove
+                declutter.last_masks.clear()
+                labels = {}
+                residue_n = 0
+                ghost_extra = 0
+                rep["rollback"] = _why
+                rep["executed"] = True
+        except Exception as _e:
+            print(f"[清人守衛] 略過（{_e}）")
+
     # ig07 逆光提亮：polish 用評分回饋觸發曝光段（暗臉自動提亮）
     feedback = None
     if mode == "keep_person":
@@ -1892,6 +2043,7 @@ def run_one(tag: str) -> dict:
         f"{tag} 驗收回報（{ITEMS.get(tag, '')}）\n"
         f"剪裁 L{cs['L']}% T{cs['T']}% R{cs['R']}% B{cs['B']}%"
         f"{'｜' + rep['crop'] if rep.get('crop') else '｜不裁'}\n"
+        f"裁切守衛（人/文字貼邊側）: {rep.get('crop_guard') or '無'}\n"
         f"偵測數量（修前，近/遠）: {rep.get('detected', 0)}（近{_nfb[0]} 遠{_nfb[1]}）\n"
         f"偵測數量（修後複驗，近/遠）: {rep.get('detected_after', -1)}（近{_nfa[0]} 遠{_nfa[1]}）\n"
         f"遮罩佔畫面（聯集）: {rep['mask_pct']:.1f}%\n"
@@ -1903,6 +2055,7 @@ def run_one(tag: str) -> dict:
         f"密集人群: {'是（qwen 判斷=' + str(rep.get('crowd_verdict') or '未判') + '，' + str(rep.get('crowd_reason') or '') + '；分區移除預估遮罩 ' + format(rep.get('dense_ratio', 0.0) * 100, '.1f') + '%）' if rep.get('dense') else '否'}\n"
         f"GDINO偵測清單: {rep.get('gdino_detected') or '（未執行）'}｜GDINO+SAM移除: {rep.get('gdino_removed') or {}}｜模型錯誤: {rep.get('gdino_error') or '無'}\n"
         f"LUT: {rep.get('lut') or '未套用'}（膚色保護）\n"
+        f"清人回退守衛: {rep.get('rollback') or '無'}\n"
         f"移除: {rem_txt}\n"
         f"重修次數（鬼影+殘留）: {rep['repairs']}\n"
         f"自檢結果: {'通過' if _self_pass else '未通過（修後仍有偵測）'}\n"

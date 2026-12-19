@@ -843,6 +843,14 @@ log：`crowd_judge_v2.log`、`crowd_judgments_v2.json`。
 - 目視自檢 10/10：主體突出/乾淨/明亮自然/無鬼影。
 - 逐張報告已 POST 佇列（#138）；log：`new100_b4_batch.log`、`new100_b4_judge.log`。
 
+### 批次入口＋6 LUT＋第五批 ig141-150（Muse 12-18 22:35–23:05 總指令，12-19 11:21 確認執行最後一則）
+- 新增 **POST /admin/batch?key=<ADMIN_KEY>**：body `{items:[{id,code,lut?,no_crop?,force?}]}`，後台下載 IG 原圖（media/?size=l）→ 混合判斷自動 MODE（清人且可移除遮罩 ≤15% → protect1；大遮罩>15%/保留/只調色 → crop_grade_only 依規則1）→ 完整管線（裁切/清干擾/招牌 NO_CROP 自動偵測/6 LUT 規則選用），成品 `out/line_<id>_fixed.jpg`（指定 lut 時 `line_<id>_<LUT>_fixed.jpg` 供比較版）。預設非同步 202 回 job_id，`wait=1` 同步跑完；**GET /admin/batch_status** 回完成/失敗清單；逐張一行 JSONL 至 `out/batch_log.jsonl`（id/判定/LUT@強度/遮罩%/裁切）。之後跑量 Muse 直接呼叫入口，不經 LLM。
+- 新增 **6 個 33^3 .cube LUT**（`make_luts.py` 生成至 `luts/`）：GR_PositiveFilm（日光街景預設，飽和+22%/對比+18%/高光壓縮/偏暖A7G3）、GR_KodakChrome（暖陽）、GR_NaturalNegative（陰天/人像，飽和-8%/暗部提亮）、Leica_Classic（中調提亮/高光偏暖/對比+12%/飽和+8%）、Leica_Modern（中性/綠色收斂/建築人像）、Leica_M9（夜景，紅藍加深/曝光略壓/黑位扎實）。`polish.apply_scene_lut` 依規則選檔、60–80% 混合＋膚色保護；強光（近白>2%）膝點壓縮＋強度上限 65%；黑白圖只取亮度結果。逐張報告 LUT 名稱@強度（`out/line_<tag>_report.txt` 亦然）。
+- 實測：無 key 回 403；ig141 以 wait=1 同步完成（grade_only，GR_KodakChrome@80%，遮罩0，L12.9/B25 裁切）。
+- ig142-150＋ig133 修正經入口非同步執行（job `0d13c4d8dde3`，16 項含比較版，3m06s 全 ok、遮罩全 0）；ig133 極暗圖均亮度 0.059→M9 版 0.144（暗部<38 佔比 85.9%→64.4%、高光>235 佔比 0.33%→0.25% 不爆），GR 版 0.229（暗部佔比 13.6%）。ig142 判清人但可移除遮罩 24.5%>15% 依規則1改純調色。
+- 三張失敗比較版（GR 與 Leica 各一）：ig110 GR_PositiveFilm/Leica_Classic（皆 @65% 強光守衛）、ig125 GR_KodakChrome/Leica_Classic（protect1、遮罩0、GANGNAM 字保全）、ig133 GR_NaturalNegative/Leica_M9。成品皆在 out/，量測與逐張紀錄見 `out/batch_log.jsonl`。
+- Bot 重啟：2026-12-19 11:28:50，/health ok declutter_ready=true（out_files 401，quota 140/200）。待機：之後批次由 Muse 直接呼叫 /admin/batch。
+
 ### 端到端驗證 ig61–70（Muse 12-18 09:38 續批，驗收 ig51-60 10/10 後）
 - 混合判斷全數只調色（grade_only）：ig61-67/69/70 訓練分類器直判、ig68 qwen 路徑（n=0，無人群可清主題為車）。
 - 執行：全批遮罩 0.0%（crop_grade_only 為主，ig68 protect_car1 無其他車輛目標）；裁切後主體完整（ig63 右裁20% 裁出三角錐為既有 HINT）。

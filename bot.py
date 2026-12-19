@@ -822,6 +822,230 @@ async def admin_feedback(request: Request, key: str = ""):
     return {"ok": True, "queued": True, "userId": "muse", "total": total}
 
 
+# ---------------------------------------------------------------- 批次入口（Muse 直接呼叫，不經 LLM）
+_BATCH_LOG = OUT_DIR / "batch_log.jsonl"
+_batch_lock = threading.Lock()
+_batch_state = {"running": False, "job_id": "", "started_at": "", "finished_at": "",
+                "total": 0, "completed": [], "failed": []}
+
+
+def _batch_load_log():
+    try:
+        if _BATCH_LOG.is_file():
+            for _line in _BATCH_LOG.read_text(encoding="utf-8").splitlines():
+                _line = _line.strip()
+                if not _line:
+                    continue
+                try:
+                    _rec = json.loads(_line)
+                except Exception:
+                    continue
+                if _rec.get("status") == "ok":
+                    _batch_state["completed"].append(_rec)
+                elif _rec.get("status") == "error":
+                    _batch_state["failed"].append(_rec)
+    except Exception:
+        pass
+
+
+_batch_load_log()
+
+
+def _batch_check_key(key: str = "") -> bool:
+    return bool(ADMIN_KEY) and hmac.compare_digest(key or "", ADMIN_KEY)
+
+
+def _batch_append_log(rec: dict) -> None:
+    with _batch_lock:
+        if rec.get("status") == "ok":
+            _batch_state["completed"].append(rec)
+        elif rec.get("status") == "error":
+            _batch_state["failed"].append(rec)
+        try:
+            with open(_BATCH_LOG, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        except Exception:
+            pass
+
+
+def _batch_finish(job_id: str) -> None:
+    with _batch_lock:
+        if _batch_state.get("job_id") == job_id:
+            _batch_state["running"] = False
+            _batch_state["finished_at"] = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+
+
+def _batch_download(code: str, dest: Path, force: bool = False):
+    if dest.is_file() and dest.stat().st_size > 10000 and not force:
+        return True, "cached"
+    url = f"https://www.instagram.com/p/{code}/media/?size=l"
+    last = None
+    for _attempt in range(3):
+        try:
+            r = requests.get(url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}, timeout=60)
+            r.raise_for_status()
+            if not r.content.startswith(b"\xff\xd8"):
+                raise ValueError(f"not jpeg head={r.content[:8]!r} len={len(r.content)}")
+            dest.write_bytes(r.content)
+            return True, "downloaded"
+        except Exception as e:
+            last = e
+            time.sleep(3)
+    return False, f"download fail: {last}"
+
+
+def _batch_valid_id(s: str) -> bool:
+    return bool(s) and len(s) <= 64 and all(c.isalnum() or c in "_-" for c in s)
+
+
+def _batch_run_items(items: list, job_id: str) -> list:
+    """批次主體：下載原圖 → 混合判斷定 MODE（清人且可移除遮罩≤15%→protect1；
+    人群氛圍/大遮罩>15%→crop_grade_only 依規則1）→ ig_batch.run_one 完整管線
+    （裁切/清干擾/調色/GR·Leica LUT）。招牌文字類場景自動 NO_CROP。
+    item 可選欄位：lut（強制 LUT，輸出 line_{id}_{lut}_fixed.jpg）、no_crop、force（強制重下載）。
+    每張 append 一行 JSONL 到 out/batch_log.jsonl。"""
+    import ig_batch
+
+    results = []
+    for item in items:
+        item_id = str((item or {}).get("id", "")).strip()
+        code = str((item or {}).get("code", "")).strip()
+        lut = (item or {}).get("lut") if isinstance(item, dict) else None
+        if lut not in polish.GR_LEICA_LUTS:
+            lut = None
+        run_tag = f"{item_id}_{lut}" if lut else item_id
+        rec = {"ts": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
+               "job_id": job_id, "id": item_id, "code": code, "run_tag": run_tag,
+               "status": "error"}
+        try:
+            if not _batch_valid_id(item_id) or not _batch_valid_id(code):
+                raise ValueError(f"invalid id/code: {item_id!r}/{code!r}")
+            try:
+                os.chdir(BASE_DIR)
+            except Exception:
+                pass
+            run_orig = OUT_DIR / f"line_{run_tag}_orig.jpg"
+            base_orig = OUT_DIR / f"line_{item_id}_orig.jpg"
+            if run_tag != item_id and base_orig.is_file() and not run_orig.is_file():
+                run_orig.write_bytes(base_orig.read_bytes())
+            ok, _dl = _batch_download(code, run_orig, force=bool((item or {}).get("force")))
+            if not ok:
+                raise RuntimeError(_dl)
+            raw = run_orig.read_bytes()
+            # 招牌/文字場景 → NO_CROP（裁切會切字，Muse ig125 教訓）
+            _signage = bool((item or {}).get("no_crop"))
+            if not _signage:
+                try:
+                    _scene = scoring.analyze_scene(raw) or {}
+                    _txt = " ".join(str(_scene.get(k, "")) for k in
+                                      ("main_subject", "distracting_objects", "clutter_classes"))
+                    _signage = any(k in _txt for k in ("招牌", "文字", "橫幅", "海報", "看板", "字幕", "標示", "sign"))
+                except Exception:
+                    _signage = False
+            if _signage:
+                ig_batch.NO_CROP.add(run_tag)
+            j = scoring.analyze_crowd_hybrid(raw) or {}
+            ind = j.get("indicators") or {}
+            crowd = float(ind.get("crowd_ratio") or 0.0)
+            mx = float(ind.get("max_person_ratio") or 0.0)
+            n = int(ind.get("n") or 0)
+            removable = max(0.0, crowd - mx)
+            vcode = j.get("verdict_code") or ""
+            mode_reason = ""
+            if vcode == "remove" and removable <= 15.0 and n >= 2:
+                mode = "protect1"  # 單一主體＋小背景人：清背景、主體保護
+            else:
+                mode = "crop_grade_only"
+                if vcode == "remove":
+                    mode_reason = f"判清人但可移除遮罩約{removable:.1f}%>15%依規則1不硬清改裁切調色"
+            ig_batch.MODE[run_tag] = mode
+            ig_batch.ITEMS[run_tag] = f"batch({code})"
+            if lut:
+                ig_batch.LUT_OVERRIDE[run_tag] = lut
+            rep = ig_batch.run_one(run_tag)
+            rec.update({
+                "status": "ok", "verdict": j.get("verdict"), "verdict_code": vcode,
+                "source": j.get("source"), "confidence": j.get("confidence"),
+                "n": n, "crowd_ratio": crowd, "max_person_ratio": mx,
+                "mode": mode, "mode_reason": mode_reason, "no_crop": _signage,
+                "lut": rep.get("lut"), "mask_pct": rep.get("mask_pct"),
+                "crop": rep.get("crop") or "不裁",
+                "output": f"out/line_{run_tag}_fixed.jpg",
+            })
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            rec.update({"status": "error", "error": str(e)[:500]})
+        _batch_append_log(rec)
+        results.append(rec)
+        _log(f"[batch] {run_tag} status={rec.get('status')} lut={rec.get('lut')} mask={rec.get('mask_pct')}")
+    return results
+
+
+def _batch_worker(items: list, job_id: str) -> None:
+    try:
+        _batch_run_items(items, job_id)
+    finally:
+        _batch_finish(job_id)
+
+
+@app.post("/admin/batch")
+async def admin_batch(request: Request, key: str = "", wait: int = 0):
+    """Muse 直接批次修圖（不經 LLM）：POST /admin/batch?key=<ADMIN_KEY>
+    body: {"items":[{"id":"ig141","code":"DGpm_jIvI9A"}, ...]}
+    預設背景執行回 202（再查 GET /admin/batch_status）；wait=1 同步跑完回結果。
+    成品 out/line_<id>_fixed.jpg，逐張一行 JSONL：out/batch_log.jsonl。"""
+    if not _batch_check_key(key):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"error": "invalid json"}, status_code=400)
+    items = (body or {}).get("items")
+    if not isinstance(items, list) or not items:
+        return JSONResponse({"error": "items is required"}, status_code=400)
+    if len(items) > 200:
+        return JSONResponse({"error": "too many items (max 200)"}, status_code=400)
+    job_id = uuid.uuid4().hex[:12]
+    with _batch_lock:
+        if _batch_state["running"]:
+            return JSONResponse({"error": "batch already running",
+                                 "job_id": _batch_state["job_id"]}, status_code=409)
+        _batch_state.update({"running": True, "job_id": job_id,
+                             "started_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
+                             "finished_at": "", "total": len(items)})
+    _log(f"收到批次入口呼叫 job={job_id} n={len(items)} wait={wait}")
+    if wait:
+        import asyncio
+        try:
+            results = await asyncio.to_thread(_batch_run_items, items, job_id)
+        finally:
+            _batch_finish(job_id)
+        ok_n = sum(1 for r in results if r.get("status") == "ok")
+        return {"ok": ok_n == len(results), "job_id": job_id,
+                "completed": results, "completed_count": ok_n,
+                "failed_count": len(results) - ok_n}
+    threading.Thread(target=_batch_worker, args=(items, job_id), daemon=True).start()
+    return JSONResponse({"ok": True, "job_id": job_id, "total": len(items),
+                         "status": "started", "status_url": "/admin/batch_status"}, status_code=202)
+
+
+@app.get("/admin/batch_status")
+def admin_batch_status(key: str = ""):
+    """批次完成清單：GET /admin/batch_status?key=<ADMIN_KEY>"""
+    if not _batch_check_key(key):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    with _batch_lock:
+        return {"ok": True, "running": _batch_state["running"], "job_id": _batch_state["job_id"],
+                "started_at": _batch_state["started_at"], "finished_at": _batch_state["finished_at"],
+                "total": _batch_state["total"],
+                "completed_count": len(_batch_state["completed"]),
+                "failed_count": len(_batch_state["failed"]),
+                "completed": list(_batch_state["completed"]),
+                "failed": list(_batch_state["failed"]),
+                "log": "out/batch_log.jsonl"}
+
+
 @app.get("/admin/recent")
 def admin_recent(key: str = ""):
     import html as _html

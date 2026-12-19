@@ -63,19 +63,29 @@ def _auto_exposure(bgr: np.ndarray, strength: float,
     return cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)
 
 
-def _lift_shadows_only(bgr: np.ndarray, strength: float, target: float = 0.34) -> np.ndarray:
+def _lift_shadows_only(bgr: np.ndarray, strength: float, target: float = 0.34,
+                       _deep: bool = False) -> np.ndarray:
     """夜景專用（Muse 2026-12-15 維港夜景過曝修正）：只提陰影暗部，高光/燈光區不動。
 
     先以 _auto_exposure 算全圖提亮版，再依原圖逐像素亮度混合：L>=0.45 全保留原圖，
     L<=0.15 全用提亮版，中間平滑過渡。避免整體 gamma 拉亮把燈光/招牌高光推爆。
+    極暗原圖（均亮度 <0.10，Muse 驗收 ig133）gamma 下限放寬至 0.55 並在首輪後仍 <0.16
+    時再提一輪（target 0.42）；高光依舊由混合權重保護不拉亮。
     """
-    lifted = _auto_exposure(bgr, strength=strength, target=target,
-                            gamma_lo=0.75, gamma_hi=1.35)
     lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)
     lum = lab[:, :, 0].astype(np.float64) / 255.0
+    _mean0 = float(lum.mean())
+    lifted = _auto_exposure(bgr, strength=strength, target=target,
+                            gamma_lo=(0.70 if _deep else (0.55 if _mean0 < 0.12 else 0.75)),
+                            gamma_hi=1.35)
     w = np.clip((0.45 - lum) / 0.30, 0.0, 1.0)[:, :, None]
-    return np.clip(bgr.astype(np.float64) * (1.0 - w) + lifted.astype(np.float64) * w,
-                   0, 255).astype(np.uint8)
+    out = np.clip(bgr.astype(np.float64) * (1.0 - w) + lifted.astype(np.float64) * w,
+                  0, 255).astype(np.uint8)
+    if _mean0 < 0.10 and not _deep:
+        _m2 = float(cv2.cvtColor(out, cv2.COLOR_BGR2LAB)[:, :, 0].mean()) / 255.0
+        if _m2 < 0.16:
+            return _lift_shadows_only(out, strength=strength, target=0.42, _deep=True)
+    return out
 
 
 def _levels_stretch(bgr: np.ndarray, lo_p: float, hi_p: float) -> np.ndarray:
@@ -275,7 +285,68 @@ def _lut_curve(x: np.ndarray, gamma: float, lift: float, knee: float = 0.85) -> 
     return np.clip(y, 0.0, 1.0)
 
 
-def apply_scene_lut(image_bytes: bytes, strength: float = 0.8) -> tuple[bytes, str]:
+# ---------------------------------------------------------------- GR / Leica 6 LUT（Muse 12-18）
+# luts/*.cube 由 make_luts.py 生成（33^3）。規則選檔：夜景 Leica_M9／暖陽 GR_KodakChrome／
+# 日光街景 GR_PositiveFilm 或 Leica_Classic／人像 Leica_Modern 或 GR_NaturalNegative／陰天 GR_NaturalNegative。
+# 以 60–80% 強度與原圖混合、膚色保護（既有 _skin_mask 降混合）；強光（近白 >2%）時膝點壓縮＋強度上限 65%。
+_LUT_DIR = Path(__file__).resolve().parent / "luts"
+GR_LEICA_LUTS = ["GR_PositiveFilm", "GR_KodakChrome", "GR_NaturalNegative",
+                 "Leica_Classic", "Leica_Modern", "Leica_M9"]
+_CUBE_CACHE: dict = {}
+
+
+def _load_cube(name: str):
+    """讀 luts/<name>.cube，回 (size,size,size,3) 陣列（索引 [b,g,r]，RGB 值）；缺檔回 None。"""
+    if name in _CUBE_CACHE:
+        return _CUBE_CACHE[name]
+    path = _LUT_DIR / f"{name}.cube"
+    cube = None
+    if path.is_file():
+        try:
+            size = None
+            vals = []
+            for line in path.read_text(encoding="utf-8").splitlines():
+                s = line.strip()
+                if not s or s.startswith("#"):
+                    continue
+                if s.upper().startswith("LUT_3D_SIZE"):
+                    size = int(s.split()[-1])
+                    continue
+                if s[0].isdigit() or s[0] in "+-.":
+                    parts = s.split()
+                    if len(parts) >= 3:
+                        vals.append([float(parts[0]), float(parts[1]), float(parts[2])])
+            if size and len(vals) == size ** 3:
+                cube = np.asarray(vals, dtype=np.float32).reshape(size, size, size, 3)
+        except Exception:
+            cube = None
+    _CUBE_CACHE[name] = cube
+    return cube
+
+
+def _apply_cube_rgb(x_rgb: np.ndarray, cube: np.ndarray) -> np.ndarray:
+    """x_rgb (H,W,3) float 0~1 → 三線性插值套 LUT，回同形 float。"""
+    size = cube.shape[0]
+    pos = np.clip(x_rgb, 0.0, 1.0) * (size - 1)
+    i0 = np.floor(pos).astype(np.int32)
+    np.clip(i0, 0, size - 2, out=i0)
+    f = pos - i0
+    r0, g0, b0 = i0[:, :, 0], i0[:, :, 1], i0[:, :, 2]
+    fr, fg, fb = f[:, :, 0][:, :, None], f[:, :, 1][:, :, None], f[:, :, 2][:, :, None]
+    c000 = cube[b0, g0, r0]; c100 = cube[b0, g0, r0 + 1]
+    c010 = cube[b0, g0 + 1, r0]; c110 = cube[b0, g0 + 1, r0 + 1]
+    c001 = cube[b0 + 1, g0, r0]; c101 = cube[b0 + 1, g0, r0 + 1]
+    c011 = cube[b0 + 1, g0 + 1, r0]; c111 = cube[b0 + 1, g0 + 1, r0 + 1]
+    c00 = c000 * (1 - fr) + c100 * fr
+    c10 = c010 * (1 - fr) + c110 * fr
+    c01 = c001 * (1 - fr) + c101 * fr
+    c11 = c011 * (1 - fr) + c111 * fr
+    c0 = c00 * (1 - fg) + c10 * fg
+    c1 = c01 * (1 - fg) + c11 * fg
+    return np.clip(c0 * (1 - fb) + c1 * fb, 0.0, 1.0)
+
+
+def apply_scene_lut(image_bytes: bytes, strength: float = 0.8, lut_name: Optional[str] = None) -> tuple[bytes, str]:
     """依場景選 LUT 混合原圖，回傳 (JPEG bytes, LUT 名稱@強度%)。失敗回原圖與「未套用」。"""
     try:
         bgr = _load_bgr(image_bytes)
@@ -291,7 +362,55 @@ def apply_scene_lut(image_bytes: bytes, strength: float = 0.8) -> tuple[bytes, s
         hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
         sat_mean = float(hsv[:, :, 1].mean())
         dark_frac = float((lab[:, :, 0] < 38).mean())  # L<0.15 的暗像素佔比（夜景招牌亮、均值被拉高時的判準）
-        if lum < 0.20 or (lum < 0.30 and dark_frac > 0.35):
+        _is_night = lum < 0.20 or (lum < 0.30 and dark_frac > 0.35)
+        _neutral_pre = sat_mean < 10.0  # 黑白圖
+        _hl_pre = float((lab[:, :, 0] > 235).mean())
+        try:
+            _skin_frac = float(_skin_mask(bgr).mean())
+        except Exception:
+            _skin_frac = 0.0
+        # GR/Leica 6 LUT 規則選檔（Muse 12-18）：夜景→Leica_M9；暖陽→GR_KodakChrome；
+        # 人像（膚色佔比高）→Leica_Modern；日光街景→GR_PositiveFilm 或 Leica_Classic（高飽和）；
+        # 陰天/其餘→GR_NaturalNegative。lut_name 指定合法檔名時強制套用。
+        if lut_name and lut_name in GR_LEICA_LUTS:
+            _cube_name = lut_name
+        elif _is_night:
+            _cube_name = "Leica_M9"
+        elif _neutral_pre:
+            _cube_name = "Leica_Modern"
+        elif warm > 18:
+            _cube_name = "GR_KodakChrome"
+        elif _skin_frac > 0.06:
+            _cube_name = "Leica_Modern"
+        elif lum > 0.34 and sat_mean > 55:
+            _cube_name = "Leica_Classic"
+        elif lum > 0.34:
+            _cube_name = "GR_PositiveFilm"
+        else:
+            _cube_name = "GR_NaturalNegative"
+        _cube = _load_cube(_cube_name)
+        if _cube is not None:
+            try:
+                _x_rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB).astype(np.float64) / 255.0
+                _graded = _apply_cube_rgb(_x_rgb, _cube)
+                if _neutral_pre:  # 黑白圖：只取 LUT 亮度結果保黑白，不引入色偏
+                    _g = _graded.mean(axis=2, keepdims=True)
+                    _graded = np.repeat(_g, 3, axis=2)
+                _s_eff = float(np.clip(strength, 0.0, 0.8))
+                if _hl_pre > 0.02:  # 強光守衛：膝點壓縮高光＋強度上限 65%（ig110 太陽不放大）
+                    _graded = np.where(_graded > 0.78, 0.78 + (_graded - 0.78) * 0.5, _graded)
+                    _s_eff = min(_s_eff, 0.65)
+                _sk = cv2.GaussianBlur(_skin_mask(bgr).astype(np.float32), (0, 0), 2)[:, :, None]
+                _w = _s_eff * (1.0 - 0.65 * _sk)
+                _out_rgb = np.clip(_x_rgb * (1.0 - _w) + _graded * _w, 0.0, 1.0) * 255.0
+                _out_bgr = cv2.cvtColor(_out_rgb.astype(np.uint8), cv2.COLOR_RGB2BGR)
+                _ok, _buf = cv2.imencode(".jpg", _out_bgr, [cv2.IMWRITE_JPEG_QUALITY, 92])
+                if _ok:
+                    return _buf.tobytes(), (_cube_name + "(黑白中性)" if _neutral_pre else _cube_name) + f"@{int(round(_s_eff * 100))}%"
+            except Exception:
+                import traceback
+                traceback.print_exc()
+        if _is_night:
             name = "夜景通透"
         elif warm > 18:
             name = "日光暖陽"

@@ -857,6 +857,12 @@ log：`crowd_judge_v2.log`、`crowd_judgments_v2.json`。
 3. **高光分級保護**（ig161 演唱會/招牌，原圖近白佔比 19.8%）：極亮 >8% 時 LUT 膝點改 0.90/斜率 0.7＋強度上限 50%、polish 柔壓膝點回 0.88，保留高光階調不洗灰；2–8% 維持膝點 0.78＋@65%（ig110 單測仍 @65% PASS，ig161 單測 @50% PASS）。
 - 驗證：py_compile OK＋守衛單測全 PASS（test_guards.py，未重跑整批）。Bot 重啟 2026-12-19 14:05:58，/health ok（out_files 699，quota 141/200）。註：Muse 明示 12/20 不執行新指令。
 
+### 比較版成品＋LINE 入口共用管線確認（Muse 12-19 15:11）
+- **GR/Leica 比較版**（當前管線經 /admin/batch 重產，jobs `934a9ab105af`＋ig110 no_crop 版 `c5562c2d80f8`，皆遮罩 0）：`out/line_ig110_gr.jpg`（GR_PositiveFilm@65%）/ `line_ig110_leica.jpg`（Leica_Classic@65%）、`line_ig125_gr.jpg`（GR_KodakChrome@80%）/ `line_ig125_leica.jpg`（Leica_Classic@80%）、`line_ig133_gr.jpg`（GR_NaturalNegative@80%）/ `line_ig133_leica.jpg`（Leica_M9@80%）。量測供 Hugh 選預設：ig110 平均飽和 GR 109.6 vs Leica 99.5（GR 較飽和）；ig125 GR 158.6 vs 151.5；ig133 平均亮度 GR 0.229 vs Leica 0.144（GR 暗部較亮）、高光佔比皆 <0.4% 不爆。
+- **LINE 共用管線**：檢查發現 LINE 入口（bot._process_photo_inner）原本有裁切＋declutter 但無守衛、且缺 scene LUT；現已接入與批次完全相同的三個共用步驟——(a) 裁切前 `ig_batch._crop_edge_forbidden_sides`（人/文字貼邊禁該側）；(b) 清人前存幀、移除後 `ig_batch._removal_selfcheck_failed` 自檢回退（遮罩>15%/灰塊/殘影人形）；(c) polish 後 `polish.apply_scene_lut`（含出口A保底路徑）。LINE 專屬額外步驟（評分/三風格競賽/失真校正/SR）保留。
+- **實測**（直呼 _process_photo_inner，皆 failed=None）：ig217 裁切守衛攔截 R25＋Leica_Modern@65%；ig169 裁切守衛攔截 R25、清人自檢「遮罩18.3%>15%」回退保留原圖、GR_KodakChrome@80%（proc.log 15:16-15:17）。
+- Bot 重啟 2026-12-19 15:13:34，/health ok（quota 142/200）。12/20 不執行新指令已記。
+
 ### 端到端驗證 ig61–70（Muse 12-18 09:38 續批，驗收 ig51-60 10/10 後）
 - 混合判斷全數只調色（grade_only）：ig61-67/69/70 訓練分類器直判、ig68 qwen 路徑（n=0，無人群可清主題為車）。
 - 執行：全批遮罩 0.0%（crop_grade_only 為主，ig68 protect_car1 無其他車輛目標）；裁切後主體完整（ig63 右裁20% 裁出三角錐為既有 HINT）。

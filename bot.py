@@ -314,6 +314,11 @@ def _process_photo_inner(user_id: str, message_id: str) -> dict:
         # 評分服務掛了仍然「無條件修圖」；調色再失敗也保底輸出原圖，不要整張回失敗（出口A，Muse 第6項查因）
         _log("[出口A] scoring.analyze_photo 回傳 None，改走保底輸出（polish 或原圖）")
         fixed = polish.polish_image(raw, strength=2) or raw
+        try:
+            fixed, _lut_a = polish.apply_scene_lut(fixed)
+            _log(f"[出口A] 場景LUT: {_lut_a}")
+        except Exception as _e:
+            _log(f"[出口A] LUT略過: {_e}")
         name = _save_output(message_id, fixed, raw_bytes=raw)
         return {"failed": None,
                 "line": "評分服務暫時不線上，但攝影眼仍先把照片修好了 👀✨",
@@ -337,9 +342,24 @@ def _process_photo_inner(user_id: str, message_id: str) -> dict:
             crop_info = scoring.analyze_crop(raw, model=MODEL)
         _log(f"構圖裁切判定: {crop_info}")
         if crop_info and crop_info.get("needs_crop"):
-            c = crop_info["crop"]
+            c = dict(crop_info["crop"])
             bgr0 = undistort_bgr_from_bytes(raw)
-            cropped_bgr, px = scoring.apply_crop_pct(bgr0, c)
+            # 裁切邊界守衛（與批次入口共用同一 helper，Muse 驗收 ig201-300 失敗模式1）：
+            # 人/招牌文字跨裁切線或伸入裁切帶 → 禁止該側裁切
+            try:
+                import ig_batch as _ig_batch_mod
+                _forb = _ig_batch_mod._crop_edge_forbidden_sides(bgr0, c)
+                for _side, _key in (("L", "left"), ("T", "top"), ("R", "right"), ("B", "bottom")):
+                    if _side in _forb and float(c.get(_key, 0) or 0) > 0:
+                        _log(f"📐 裁切守衛: {_side}側人/文字貼邊，禁止裁切（原{_key}={c[_key]}%）")
+                        c[_key] = 0.0
+            except Exception as _e:
+                _log(f"📐 裁切守衛略過: {_e}")
+            if any(float(v or 0) > 0 for v in c.values()):
+                cropped_bgr, px = scoring.apply_crop_pct(bgr0, c)
+            else:
+                cropped_bgr, px = None, None
+                _log("📐 裁切守衛: 全側禁止，不裁切")
             if cropped_bgr is not None:
                 work_raw = bytes_from_bgr(cropped_bgr)
                 crop_pct_txt = (f"L{c['left']}% T{c['top']}% "
@@ -404,6 +424,8 @@ def _process_photo_inner(user_id: str, message_id: str) -> dict:
                     aggressive_people = False
                     clutter_types = [t for t in clutter_types if t != "person"]
             passes = 4 if aggressive_people else 1
+            _pre_remove_bgr = bgr.copy()       # 清人自檢守衛回退幀（與批次入口相同邏輯）
+            _pre_remove_bytes = work_raw
             cleaned, removed = _declutter_mod.declutter_full(
                 bgr, clutter_types, passes=passes, aggressive_people=aggressive_people)
             if cleaned is not None and removed:
@@ -459,7 +481,33 @@ def _process_photo_inner(user_id: str, message_id: str) -> dict:
                     if n_res:
                         _log(f"VLM 殘留補刀 {n_res} 項完成")
 
-                clean_note = "·".join(f"{n}{lab}" for lab, n in labels.items())
+                # 清人自檢守衛（與批次入口共用 ig_batch._removal_selfcheck_failed）：
+                # 遮罩>15%／均勻灰塊／殘影人形 → 回退移除前原圖僅調色，誠實標註
+                _bad, _why = False, ""
+                try:
+                    import cv2 as _cv2
+                    import ig_batch as _ig_batch_mod2
+                    _fh, _fw = cleaned.shape[:2]
+                    _union = np.zeros((_fh, _fw), np.uint8)
+                    for _m in (_declutter_mod.last_masks or []):
+                        if _m is None:
+                            continue
+                        _mm = _m if _m.shape[:2] == (_fh, _fw) else _cv2.resize(
+                            _m, (_fw, _fh), interpolation=_cv2.INTER_NEAREST)
+                        _union = np.maximum(_union, _mm)
+                    _bad, _why = _ig_batch_mod2._removal_selfcheck_failed(cleaned, _union)
+                except Exception as _e:
+                    _log(f"清人守衛略過: {_e}")
+                if _bad:
+                    _log(f"⚠ 清人自檢未過（{_why}）→ 回退保留原圖僅調色")
+                    work_raw = _pre_remove_bytes
+                    cleaned = _pre_remove_bgr
+                    removed = []
+                    labels = {}
+                    clean_note = (clean_note + "\n" if clean_note else "") + \
+                        f"⚠ 自動去人自檢未過（{_why}），已保留原圖僅調色"
+                else:
+                    clean_note = "·".join(f"{n}{lab}" for lab, n in labels.items())
                 _log(f"雜物移除(依大眾需求): {clean_note} | subject_people={is_about_people} types={clutter_types}")
             else:
                 _reason = getattr(_declutter_mod, "last_error", "") or "目標過大/人多保留"
@@ -530,6 +578,15 @@ def _process_photo_inner(user_id: str, message_id: str) -> dict:
         # 調色步驟異常時保底輸出目前的圖（剪裁/去雜物成果），不要整張回失敗（維港夜景事件 2026-12-15）
         _log("[出口B] polish_image(work_raw) 回傳 None，保底以目前圖繼續輸出（Muse 第6項查因）")
         base = work_raw
+
+    # 場景 LUT（與批次入口共用 polish.apply_scene_lut：GR/Leica 6LUT 規則選檔、膚色保護、
+    # 強光@65%／極亮@50%高光守衛；批次管線同一步驟，LINE 先前缺此步）
+    try:
+        base, _lut_name = polish.apply_scene_lut(base)
+        _log(f"場景LUT: {_lut_name}")
+        clean_note = (clean_note + "\n" if clean_note else "") + f"🎨 {_lut_name}"
+    except Exception as _e:
+        _log(f"場景LUT略過: {_e}")
 
     best_bytes, best_s1, best_style, best_cand = None, None, "", -1
     best_polished = -1  # 修圖版最高分

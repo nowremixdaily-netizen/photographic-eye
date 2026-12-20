@@ -36,3 +36,5 @@ batch_test/
 batch_bad/
 batch_master/
 batch_showcase/
+auto_update.log
+auto_update.failed

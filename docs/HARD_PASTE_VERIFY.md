@@ -870,6 +870,12 @@ log：`crowd_judge_v2.log`、`crowd_judgments_v2.json`。
 - LINE 與批次入口同走 `polish.apply_scene_lut`，改一處兩邊生效。`out/line_ig110/125/133_gr.jpg` 比較成品已刪（決策已定），Leica 版保留。
 - 驗證：重跑 make_luts 只生成 3 檔；GR cube 載入回 None；ig110→Leica_Classic@65%、ig125→Leica_Classic@80%、ig133→Leica_M9@80%、ig161→Leica_Classic@50%。Bot 重啟 2026-12-19 15:52:48，/health ok（quota 143/200）。12/20 不執行新指令已記。
 
+### crowd4995 真重訓（Muse 12-20：4995 真標籤、5-fold CV、只回一行數字）
+- 標籤來源：佇列「標籤1/5～標籤續4500＋標籤送完」解析 `code:清人/保留人群/只調色`，去重後 4,983 筆（佇列含重複推送、無標籤衝突），存 `labels4995.txt`（remove 1,154／keep 965／grade_only 2,864）。
+- 特徵：逐張下載 IG 原圖（29 張 404 略過）→ CLIP ViT-B/32 embedding（512 維、批次）＋YOLO11-seg 單次推理指標（n／crowd_ratio／max_person_ratio）；訓練特徵與 scoring._feature_assemble 介面一致、TF-IDF 維度 0（真標籤集無 summary 欄，推論端空詞彙恆零只靠 CLIP+YOLO）。成功 **4,954 張**（remove 1,145／keep 956／grade_only 2,853），特徵存 `features4995.npz`（本機檔）。
+- **5-fold CV（分層、OOF）**：總準確率 **74.10%**；逐類清人 59.83%／保留 73.85%／只調色 79.92%；混淆矩陣 rows=true[remove,keep,grade] cols=pred `[[685,205,255],[173,706,77],[444,129,2280]]`；**keep→remove 18.10%、grade→remove 15.56%**（非清人誤判清人 16.20%）。各 fold 72.45–75.66%。
+- 全資料重訓存 `crowd_classifier.pt`（取代弱標籤版；`.pt` 依 .gitignore 不入庫，auto_update 拉 code 後權重需保留本機檔），temperature=3.0 校準，推論端載入與 `_trained_probs` 驗證通過。
+
 ### 端到端驗證 ig61–70（Muse 12-18 09:38 續批，驗收 ig51-60 10/10 後）
 - 混合判斷全數只調色（grade_only）：ig61-67/69/70 訓練分類器直判、ig68 qwen 路徑（n=0，無人群可清主題為車）。
 - 執行：全批遮罩 0.0%（crop_grade_only 為主，ig68 protect_car1 無其他車輛目標）；裁切後主體完整（ig63 右裁20% 裁出三角錐為既有 HINT）。

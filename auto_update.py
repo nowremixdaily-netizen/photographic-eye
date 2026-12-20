@@ -13,6 +13,9 @@ LOG = os.path.join(REPO, "auto_update.log")
 FAILED = os.path.join(REPO, "auto_update.failed")  # 上次失敗的 commit，不重試
 HEALTH = "http://127.0.0.1:8000/health"
 _state = {"fetch_fail_logged": 0, "skip_logged": None}
+# Windows: pythonw 底下呼叫 console 子行程（git/netstat/taskkill）會閃出黑窗，
+# 加 CREATE_NO_WINDOW 完全隱藏（2026-12-20 使用者回報每分鐘跳窗修正）
+_NO_WINDOW = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 
 
 def log(msg):
@@ -23,18 +26,21 @@ def log(msg):
 
 def git(*args):
     r = subprocess.run(["git", "-c", "core.quotepath=false", *args], cwd=REPO,
-                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+                       capture_output=True, text=True, encoding="utf-8", errors="replace",
+                       creationflags=_NO_WINDOW)
     return r.returncode, r.stdout.strip()
 
 
 def kill_port_8000():
     # Windows: 從 netstat 找 LISTENING 的 PID，只殺那一個
     out = subprocess.run(["netstat", "-ano"], capture_output=True, text=True,
-                         encoding="utf-8", errors="replace").stdout
+                         encoding="utf-8", errors="replace",
+                         creationflags=_NO_WINDOW).stdout
     for ln in out.splitlines():
         p = ln.split()
         if len(p) >= 5 and p[1].endswith(":8000") and p[3] == "LISTENING":
-            subprocess.run(["taskkill", "/PID", p[4], "/F"], capture_output=True)
+            subprocess.run(["taskkill", "/PID", p[4], "/F"], capture_output=True,
+                           creationflags=_NO_WINDOW)
             return p[4]
     return None
 

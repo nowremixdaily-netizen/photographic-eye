@@ -373,6 +373,7 @@ CLIP_CLASS_TEXTS = {
                    "abstract light trails photo at night"],
 }
 HYBRID_CONF_THRESHOLD = 0.60  # 分類器信心 >= 此值直接採用，低於才交 qwen
+REMOVE_CONF_THRESHOLD = 0.50  # Muse 12-20：分類器判清人信心 <0.50 不直採，改交 qwen 二判／保守保留（壓危險誤判）
 
 
 def _get_clip():
@@ -591,7 +592,9 @@ def analyze_crowd_hybrid(image_bytes: bytes, model: str = DEFAULT_MODEL) -> dict
         # 交 qwen 依「單一主體＋小背景人＝清人」裁決（ig10 驗收修正）
         _weak_keep_single = (_top_code == "keep" and _probs[_top_code] < 0.70
                              and float(_ind.get("max_person_ratio", 0)) >= 10)
-        if _probs[_top_code] >= HYBRID_CONF_THRESHOLD and not _weak_keep_single:
+        # 清人門檻（Muse 12-20）：判清人且信心 <0.50 不直採，落入下方 qwen 二判／保守保留
+        _weak_remove = (_top_code == "remove" and float(_probs.get("remove", 0)) < REMOVE_CONF_THRESHOLD)
+        if _probs[_top_code] >= HYBRID_CONF_THRESHOLD and not _weak_keep_single and not _weak_remove:
             out.update({"verdict": _label[_top_code], "verdict_code": _top_code, "source": _src_name,
                         "reason": f"{'訓練分類器' if _src_name=='trained_classifier' else 'CLIP零樣本分類器'}信心{out['confidence']:.2f}"
                                   f"（清人{_probs['remove']:.2f}/保留{_probs['keep']:.2f}/只調色{_probs['grade_only']:.2f}）"

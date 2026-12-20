@@ -1473,21 +1473,46 @@ def _wire_remove(bgr: np.ndarray) -> tuple[np.ndarray, int]:
     return (out if out is not None else bgr), n_seg
 
 
+_ocr_reader = None
+_ocr_failed = False
+
+
+def _get_ocr_reader():
+    """EasyOCR（en + 繁中）lazy 載入；失敗只記錄一次回 None（守衛退回 GDINO 文字框）。"""
+    global _ocr_reader, _ocr_failed
+    if _ocr_reader is not None:
+        return _ocr_reader
+    if _ocr_failed:
+        return None
+    try:
+        import easyocr
+        _ocr_reader = easyocr.Reader(["en", "ch_tra"], gpu=True, verbose=False)
+        print("[裁切守衛] EasyOCR 載入完成（en+ch_tra）")
+    except Exception as e:
+        _ocr_failed = True
+        print(f"[裁切守衛] EasyOCR 載入失敗（{type(e).__name__}: {e}）→ 只用 GDINO 文字判定")
+        return None
+    return _ocr_reader
+
+
 def _crop_edge_forbidden_sides(bgr, crop):
-    """裁切邊界保護（Muse 驗收 ig201-300=92/100 失敗模式1）：人/招牌文字框若跨越裁切線
-    或伸入裁切帶，該側禁止裁切（合照邊緣人 ig217/245/199、文字 ig184/188 常被裁掉）。
+    """裁切邊界保護：人框跨裁切線禁止該側（Muse ig201-300）；文字框在邊緣 10% 內一律禁該側
+    （Muse 12-20 追加：ig455/483/524/541/808 邊緣小字被切，文字偵測改 EasyOCR＋GDINO 雙路）。
 
     crop: {'left','top','right','bottom'} 百分比，只評已提議裁切的側。回傳禁止側集合。
-    判定：左裁 L 要求框左界 > L+2 才放行（框跨線 x1≤L+2 即禁）；右/下由對稱邊界判。
+    - 人：左裁 L 要求框左界 > L+2 才放行（跨線即禁），右/下對稱。
+    - 文字：框任一邊落在畫面邊緣 10% 帶內（x1≤10 或 x2≥90 或 y1≤10 或 y2≥90）即禁對應側，
+      不論裁切幅度大小（小字常貼邊緣才被切）。
     """
     H, W = bgr.shape[:2]
-    boxes = []  # (x1%, y1%, x2%, y2%)
+    person_boxes = []  # (x1%, y1%, x2%, y2%)
     try:
         for f in declutter.find_clutter(bgr, ["person"]) or []:
             x1, y1, x2, y2 = [float(v) for v in f["box"]]
-            boxes.append((x1 / W * 100.0, y1 / H * 100.0, x2 / W * 100.0, y2 / H * 100.0))
+            person_boxes.append((x1 / W * 100.0, y1 / H * 100.0, x2 / W * 100.0, y2 / H * 100.0))
     except Exception as e:
         print(f"[裁切守衛] 人框偵測略過（{e}）")
+    text_boxes = []
     try:
         got = _get_gdino()
         if got is not None:
@@ -1501,28 +1526,46 @@ def _crop_edge_forbidden_sides(bgr, crop):
                 outputs = model(**inputs)
             post = processor.post_process_grounded_object_detection
             try:
-                res = post(outputs, inputs["input_ids"], threshold=0.25,
-                           text_threshold=0.2, target_sizes=[(H, W)])[0]
+                res = post(outputs, inputs["input_ids"], threshold=0.20,
+                           text_threshold=0.15, target_sizes=[(H, W)])[0]
             except TypeError:
-                res = post(outputs, threshold=0.25, text_threshold=0.2,
+                res = post(outputs, threshold=0.20, text_threshold=0.15,
                            target_sizes=[(H, W)])[0]
             for score, box in zip(res.get("scores", []), res.get("boxes", [])):
-                if float(score) < 0.30:
+                if float(score) < 0.20:
                     continue
                 x1, y1, x2, y2 = [float(v) for v in box.tolist()]
                 pct = (x1 / W * 100.0, y1 / H * 100.0, x2 / W * 100.0, y2 / H * 100.0)
                 if (pct[2] - pct[0]) > 85.0 and (pct[3] - pct[1]) > 85.0:
                     continue  # 全畫面誤判框忽略
-                boxes.append(pct)
+                text_boxes.append(pct)
     except Exception as e:
         print(f"[裁切守衛] 招牌/文字偵測略過（{type(e).__name__}: {e}）")
+    # EasyOCR 補小字（GDINO 常漏邊緣小字）
+    try:
+        reader = _get_ocr_reader()
+        if reader is not None:
+            ocr_res = reader.readtext(bgr)
+            for _bbox, _txt, _conf in ocr_res:
+                if float(_conf) < 0.30 or not str(_txt).strip():
+                    continue
+                try:
+                    xs = [float(p[0]) for p in _bbox]
+                    ys = [float(p[1]) for p in _bbox]
+                except Exception:
+                    continue
+                text_boxes.append((min(xs) / W * 100.0, min(ys) / H * 100.0,
+                                   max(xs) / W * 100.0, max(ys) / H * 100.0))
+    except Exception as e:
+        print(f"[裁切守衛] OCR 略過（{type(e).__name__}: {e}）")
     L = float((crop or {}).get("left", 0) or 0)
     T = float((crop or {}).get("top", 0) or 0)
     R = float((crop or {}).get("right", 0) or 0)
     B = float((crop or {}).get("bottom", 0) or 0)
-    M = 2.0  # 貼邊緩衝 %
+    M = 2.0  # 人框貼邊緩衝 %
+    E10 = 10.0  # 文字邊緣帶 %
     forb = set()
-    for (x1, y1, x2, y2) in boxes:
+    for (x1, y1, x2, y2) in person_boxes:
         if L > 0 and x1 <= L + M:
             forb.add("L")
         if T > 0 and y1 <= T + M:
@@ -1530,6 +1573,15 @@ def _crop_edge_forbidden_sides(bgr, crop):
         if R > 0 and x2 >= (100.0 - R) - M:
             forb.add("R")
         if B > 0 and y2 >= (100.0 - B) - M:
+            forb.add("B")
+    for (x1, y1, x2, y2) in text_boxes:
+        if L > 0 and x1 <= E10:
+            forb.add("L")
+        if T > 0 and y1 <= E10:
+            forb.add("T")
+        if R > 0 and x2 >= 100.0 - E10:
+            forb.add("R")
+        if B > 0 and y2 >= 100.0 - E10:
             forb.add("B")
     return forb
 

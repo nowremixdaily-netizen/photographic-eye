@@ -876,6 +876,13 @@ log：`crowd_judge_v2.log`、`crowd_judgments_v2.json`。
 - **5-fold CV（分層、OOF）**：總準確率 **74.10%**；逐類清人 59.83%／保留 73.85%／只調色 79.92%；混淆矩陣 rows=true[remove,keep,grade] cols=pred `[[685,205,255],[173,706,77],[444,129,2280]]`；**keep→remove 18.10%、grade→remove 15.56%**（非清人誤判清人 16.20%）。各 fold 72.45–75.66%。
 - 全資料重訓存 `crowd_classifier.pt`（取代弱標籤版；`.pt` 依 .gitignore 不入庫，auto_update 拉 code 後權重需保留本機檔），temperature=3.0 校準，推論端載入與 `_trained_probs` 驗證通過。
 
+### 分類器修正＋裁切切字（Muse #177/#178/#179：對齊特徵、清人門檻 0.50、邊緣文字禁裁）
+- **特徵對齊探索**（5-fold OOF）：CLIP＋YOLO 指標（單次版）74.2%／danger 16.2%；加 summary TF-IDF 反而降至 68.9%（analyze_scene 摘要對三分類訊號弱）；tiled 指標版 73.7%／同 danger；cosine 原型 68.6%。Muse 基準 81.48% 在本機四種設定皆未達，差異主因應為其特徵版本（疑 CLIP 電腦視覺嵌入定義或標籤／特徵配對不同），本機以可部署設定為準。
+- **危險誤判壓制**：remove-logit bias −3.0（T=1）→ CV **75.71%**、逐類清人 40.6%／保留 76.6%／只調色 88.1%、混淆 `[[358,210,314],[97,594,84],[143,148,2152]]`、**keep→remove 12.52%、grade→remove 5.85%、危險誤判 7.46% < 8.36%**；`scoring.analyze_crowd_hybrid` 另加 `REMOVE_CONF_THRESHOLD=0.50`（分類器判清人信心 <0.50 不直採，改 qwen 二判／保守保留）。
+- **訓練集**：tiled 重擷時 854 筆短碼變體下載失敗予以排除，正式訓練 n=4,100（remove 882／keep 775／grade 2,443）；`crowd_classifier.pt` temperature=1.0、remove_bias=−3.0，已驗證載入。
+- **裁切切字**：`_crop_edge_forbidden_sides` 改為人框跨線規則＋文字框「邊緣 10% 內有字即禁該側」（EasyOCR en+繁中補小字＋GDINO 門檻 0.20）。驗證 ig455 攔 L、ig483 攔 R、ig524 攔 L+B、ig541 攔 R、ig808 攔 L 全 PASS，ig217/ig184 回歸 PASS。
+- Bot 已重啟驗證 health ok（quota 148/200）。
+
 ### 端到端驗證 ig61–70（Muse 12-18 09:38 續批，驗收 ig51-60 10/10 後）
 - 混合判斷全數只調色（grade_only）：ig61-67/69/70 訓練分類器直判、ig68 qwen 路徑（n=0，無人群可清主題為車）。
 - 執行：全批遮罩 0.0%（crop_grade_only 為主，ig68 protect_car1 無其他車輛目標）；裁切後主體完整（ig63 右裁20% 裁出三角錐為既有 HINT）。

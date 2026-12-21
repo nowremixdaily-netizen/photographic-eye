@@ -20,17 +20,19 @@ from PIL import Image, ImageOps
 
 SDXL_ID = "diffusers/stable-diffusion-xl-1.0-inpainting-0.1"
 CONTROLNET_ID = "diffusers/controlnet-depth-sdxl-1.0"
-# Muse 指定 strength 帶 0.35-0.55；依場景給值（夜市需多新鮮空氣→高、黑白圖→低）
+# Muse #198：strength 降回 0.35 保結構（0.60 會把神像雕刻重畫變形）；
+# 提亮不再靠生成，改生成後 Leica 調色＋曝光補償。ControlNet 權重拉高保結構。
 STRENGTH_BY_TAG = {
-    "ig911": 0.50,  # 夜市人潮：暖燈改善
-    "ig910": 0.40,  # 海邊四格：保拼貼結構
-    "ig915": 0.45,  # 巷弄陰天：補光
-    "ig902": 0.35,  # 黑白街景：輕動（攝影意圖保留）
-    "ig912": 0.35,  # 室內雙人：保臉
+    "ig911": 0.35,
+    "ig910": 0.35,
+    "ig915": 0.35,
+    "ig902": 0.35,
+    "ig912": 0.35,
 }
-DEFAULT_STRENGTH = 0.45
+DEFAULT_STRENGTH = 0.35
 GUIDANCE = 5.0
 STEPS = 30
+CONTROLNET_SCALE = 1.2  # 拉高保結構（原 0.9）
 MAX_SIDE = 1024  # SDXL 原生工作尺寸（長邊），完成後放回原尺寸
 
 PROMPT_SYSTEM = (
@@ -284,7 +286,7 @@ def reconstruct(raw: bytes, strength: float = DEFAULT_STRENGTH, tag: str = "line
         image=Image.fromarray(cv2.cvtColor(work, cv2.COLOR_BGR2RGB)),
         mask_image=Image.fromarray(mask_work),
         control_image=Image.fromarray(cv2.cvtColor(depth, cv2.COLOR_BGR2RGB)),
-        controlnet_conditioning_scale=0.9,
+        controlnet_conditioning_scale=CONTROLNET_SCALE,
         strength=float(strength), guidance_scale=GUIDANCE, num_inference_steps=STEPS,
         generator=gen,
     ).images[0]
@@ -299,18 +301,37 @@ def reconstruct(raw: bytes, strength: float = DEFAULT_STRENGTH, tag: str = "line
     t0 = time.time()
     boxes = boxes_full
     final = paste_faces(orig_bgr, recon_full, boxes) if boxes else recon_full
+    # 提亮改走生成後處理（Muse #198）：Leica LUT＋曝光補償，不靠生成提亮避免雕刻變形
+    t_grade = time.time()
+    lut_name = None
+    try:
+        ok0, buf0 = cv2.imencode(".jpg", final, [cv2.IMWRITE_JPEG_QUALITY, 92])
+        if ok0:
+            import polish as _polish
+            graded, lut_name = _polish.apply_scene_lut(buf0.tobytes(), strength=0.7)
+            qc_fixed, lum0, lum1 = _polish.qc_brightness(graded)
+            if qc_fixed is not None:
+                graded = qc_fixed
+            _g = cv2.imdecode(np.frombuffer(graded, np.uint8), cv2.IMREAD_COLOR)
+            if _g is not None and _g.shape == final.shape:
+                final = _g
+    except Exception as _e:
+        print(f"[recon] 後處理略過（{_e}）")
+        lut_name = f"skip:{_e}"
+    t_grade_s = round(time.time() - t_grade, 1)
     # 貼回自驗：IoU + 方向（#192）
     _ok, _note = _face_dir_check(final, boxes)
-    print(f"[recon] {tag} face-check ok={_ok} {_note}")
+    print(f"[recon] {tag} face-check ok={_ok} {_note} lut={lut_name}")
     t_face = time.time() - t0
     ok_enc, buf = cv2.imencode(".jpg", final, [cv2.IMWRITE_JPEG_QUALITY, 92])
     if not ok_enc:
         raise RuntimeError("recon encode failed")
-    info = {"tag": tag, "strength": float(strength), "prompt": pos, "negative": neg,
+    info = {"tag": tag, "strength": float(strength), "controlnet_scale": CONTROLNET_SCALE,
+            "prompt": pos, "negative": neg, "lut": lut_name,
             "faces_pasted": len(boxes), "face_check_ok": bool(_ok), "face_check_note": _note,
             "orig": [W0, H0], "work": [WW, HH],
             "t_prompt_s": round(t_prompt, 1), "t_load_s": round(t_load, 1),
-            "t_gen_s": round(t_gen, 1), "t_face_s": round(t_face, 1),
+            "t_gen_s": round(t_gen, 1), "t_face_s": round(t_face, 1), "t_grade_s": t_grade_s,
             "t_total_s": round(time.time() - t_all, 1)}
     return buf.tobytes(), info
 

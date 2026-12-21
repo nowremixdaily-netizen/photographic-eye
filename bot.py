@@ -680,8 +680,7 @@ def _process_photo_inner(user_id: str, message_id: str) -> dict:
     recon_note = ""
     try:
         import recon as _recon_mod
-        _dark = s0.get("exposure", 50) < 45 or float(lum0) < 0.30
-        _rk_strength = 0.65 if _dark else 0.58  # Muse #196：0.40 太保守，改 0.55-0.65 帶
+        _rk_strength = 0.35  # Muse #198：0.60 會把雕刻/人臉重畫變形，固定 0.35 保結構，提亮走後處理
         _rk_bytes, _rk_info = _recon_mod.reconstruct(best_bytes, strength=_rk_strength, tag=f"line_{message_id}")
         _rk_name = _save_output(f"{message_id}_recon", _rk_bytes)
         recon_url = f"{public_base_url()}/files/{_rk_name}"

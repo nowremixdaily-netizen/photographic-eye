@@ -905,6 +905,7 @@ log：`crowd_judge_v2.log`、`crowd_judgments_v2.json`。
 - `bot._process_photo_inner` 在現行成品（第一張）之後產第二張 `line_<id>_recon.jpg` 並回 `recon_url`；`_run_batch` 單張時依序送出 [第一張, 重構版]，多張批次只回第一張避免超限。重構任何失敗只記 log、只回第一張不報錯。
 - 實測直呼 LINE 流程（ig912）：failed=None、IMAGE_URL＋RECON_URL 皆生成，重構版人臉直立、文字區受保護；bot 重啟 health ok。
 - **#196 參數修正**：Hugh 驗收黑風洞神像（Batu Caves 金像）舊版 strength 0.40 幾乎沒變還變暗。改 strength 0.55–0.65（LINE 弱光 0.65／其餘 0.58）、prompt 強制藍天白雲柔和陽光＋主體提亮、負向加禁變暗禁灰（dark/underexposed/gloomy/gray/desaturated/dull）。同張神像重跑 strength 0.60／gen 22s → `out/line_recon_test_fixed.jpg`（已驗證 /files 200）：神像與底座明顯提亮、藍天更飽和，meanL 0.379→0.393；細節仍有 SDXL 重畫糊化，待 Hugh 驗收定去留。
+- **#198 參數回修正**：Hugh 指 0.60 把神像雕刻重畫變形。改回 strength **0.35**、ControlNet 權重 **1.2** 保結構，提亮改生成後 **Leica LUT＋曝光補償**（不再靠生成）。同張神像重跑 0.35／gen 15s → `out/line_recon_test_fixed.jpg`（/files 200）：雕刻紋路與底座牌匾完整保留（0.60 版的糊化與假字消失），meanL 0.389；LINE 端同步固定 0.35。
 
 ### 端到端驗證 ig61–70（Muse 12-18 09:38 續批，驗收 ig51-60 10/10 後）
 - 混合判斷全數只調色（grade_only）：ig61-67/69/70 訓練分類器直判、ig68 qwen 路徑（n=0，無人群可清主題為車）。

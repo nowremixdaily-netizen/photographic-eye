@@ -543,7 +543,10 @@ def _load_trained():
 
 
 def _trained_probs(image_bytes: bytes, ind: dict):
-    """訓練好的 softmax 邏輯回歸分類器（CLIP emb＋summary TF-IDF＋YOLO 特徵）。無權重/失敗回 None。"""
+    """訓練好的分類器（CLIP emb＋TF-IDF＋YOLO 特徵）：
+    - arch='mlp'：兩層 MLP（crowd_classifier.pt 內含 W1/b1/W2/b2），remove_bias 已併入 b2；
+    - 其餘（linear）：softmax 邏輯回歸（舊權重相容）。
+    無權重/失敗回 None。"""
     _tm = _load_trained()
     if _tm is None:
         return None
@@ -556,7 +559,12 @@ def _trained_probs(image_bytes: bytes, ind: dict):
         _tf = _tfidf_transform(_summ, _tm["vocab"], _np.asarray(_tm["idf"], dtype=_np.float32))
         _x = _feature_assemble(_emb, _tf, ind)
         _xs = (_x - _np.asarray(_tm["mean"], dtype=_np.float32)) / _np.asarray(_tm["std"], dtype=_np.float32)
-        _logits = _xs @ _np.asarray(_tm["W"], dtype=_np.float32).T + _np.asarray(_tm["b"], dtype=_np.float32)
+        if _tm.get("arch") == "mlp":
+            _h = _xs @ _np.asarray(_tm["W1"], dtype=_np.float32).T + _np.asarray(_tm["b1"], dtype=_np.float32)
+            _h = _np.maximum(_h, 0.0)  # ReLU（訓練端 Dropout 推論期停用）
+            _logits = _h @ _np.asarray(_tm["W2"], dtype=_np.float32).T + _np.asarray(_tm["b2"], dtype=_np.float32)
+        else:
+            _logits = _xs @ _np.asarray(_tm["W"], dtype=_np.float32).T + _np.asarray(_tm["b"], dtype=_np.float32)
         # 溫度縮放校準：小樣本訓練 logits 過大（機率≈1.0），除以 T 拉回可路由的信心範圍（不改 argmax）
         _logits = _logits / float(_tm.get("temperature", 6.0))
         _e = _np.exp(_logits - float(_logits.max()))

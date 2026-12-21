@@ -883,6 +883,12 @@ log：`crowd_judge_v2.log`、`crowd_judgments_v2.json`。
 - **裁切切字**：`_crop_edge_forbidden_sides` 改為人框跨線規則＋文字框「邊緣 10% 內有字即禁該側」（EasyOCR en+繁中補小字＋GDINO 門檻 0.20）。驗證 ig455 攔 L、ig483 攔 R、ig524 攔 L+B、ig541 攔 R、ig808 攔 L 全 PASS，ig217/ig184 回歸 PASS。
 - Bot 已重啟驗證 health ok（quota 148/200）。
 
+### 分類器平衡（Muse #182：掃 bias −3.0→−1.0 × 門檻 0.50→0.40，danger<8.36% 下 recall 最高、目標 >55%）
+- 線性模型上限：clip+yolo bias −2.5/T1/thr0.55 → acc 75.29%、danger 8.14%、remove recall **41.8%**（最高亦僅 41.8，未達 55%）；clip-only 40.1%、＋TF-IDF 32.8% 更差。
+- **MLP（clip+yolo，h128）突破**：RAW acc 80.24%、danger 9.17%、recall 56.9%；加 bias −1.25/T1.5/thr0.50 → **acc 80.44%、danger 8.33% <8.36%、remove recall 54.5%**（h128/ep500/s42 最佳；h256 53.7%、s7 51.6%）。55% 在 danger 約束下未完全達到（差 0.5pp），但已從 40.6% 大幅提升且總分更高。
+- 選定組合：**MLP h128 ep500，remove-logit bias −1.25（併入 b2），temperature 1.5，清人門檻 0.50**。混淆 `[[481,133,268],[91,625,59],[177,74,2192]]`，keep→remove 11.74%、grade→remove 7.25%。
+- `scoring._trained_probs` 新增 arch='mlp' 分支（W1/b1/W2/b2＋ReLU），舊 linear 權重仍相容；正式權重已存 `crowd_classifier.pt`（n=4,100）並驗證推論載入、bot 重啟 health ok（quota 150/200）。
+
 ### 端到端驗證 ig61–70（Muse 12-18 09:38 續批，驗收 ig51-60 10/10 後）
 - 混合判斷全數只調色（grade_only）：ig61-67/69/70 訓練分類器直判、ig68 qwen 路徑（n=0，無人群可清主題為車）。
 - 執行：全批遮罩 0.0%（crop_grade_only 為主，ig68 protect_car1 無其他車輛目標）；裁切後主體完整（ig63 右裁20% 裁出三角錐為既有 HINT）。

@@ -900,6 +900,11 @@ log：`crowd_judge_v2.log`、`crowd_judgments_v2.json`。
 - 結論：結構與曝光改善有效，但全圖重畫會軟化小文字/招牌、人臉需貼回才可用；LINE 入口待品質門檻（文字區遮罩排除＋人臉貼回）確認後再接。
 - **#192 人臉方向修正**：真因不是 EXIF（兩張皆無 orientation）也不是 YuNet 框（框目視正確），而是工作尺寸 `(W,H)` 與遮罩 `(H,W)` 混用使臉框座標轉置；改為全程顯式 `(WW,HH)`＋貼回前 EXIF transpose 統一座標，並加 `_face_dir_check`（成品臉框對原框 IoU>0.5 且寬高比方向一致）自驗。重跑 ig911（貼回 7 臉、check ok）/ig912（貼回 2 臉、check ok），成品已覆寫 `out/line_recon911/912_fixed.jpg` 可下載。
 
+### 重構接進 LINE（Muse #194：傳一張回兩張，失敗只回第一張）
+- `recon.reconstruct(raw/bytes, strength)` 抽為共用核心：qwen prompt＋SDXL img2img＋ControlNet depth，strength 依場景（弱光/低曝光 0.50、其餘 0.40）；人臉 YuNet 遮罩排除＋貼回、EasyOCR 文字框遮罩排除雙重保護；`_face_dir_check` 自驗失敗時整張重構放棄。
+- `bot._process_photo_inner` 在現行成品（第一張）之後產第二張 `line_<id>_recon.jpg` 並回 `recon_url`；`_run_batch` 單張時依序送出 [第一張, 重構版]，多張批次只回第一張避免超限。重構任何失敗只記 log、只回第一張不報錯。
+- 實測直呼 LINE 流程（ig912）：failed=None、IMAGE_URL＋RECON_URL 皆生成，重構版人臉直立、文字區受保護；bot 重啟 health ok。
+
 ### 端到端驗證 ig61–70（Muse 12-18 09:38 續批，驗收 ig51-60 10/10 後）
 - 混合判斷全數只調色（grade_only）：ig61-67/69/70 訓練分類器直判、ig68 qwen 路徑（n=0，無人群可清主題為車）。
 - 執行：全批遮罩 0.0%（crop_grade_only 為主，ig68 protect_car1 無其他車輛目標）；裁切後主體完整（ig63 右裁20% 裁出三角錐為既有 HINT）。

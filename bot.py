@@ -674,6 +674,23 @@ def _process_photo_inner(user_id: str, message_id: str) -> dict:
     if note_short:
         compact += "｜" + "、".join(note_short)
 
+    # 生成式重構第二張（Muse #194）：以現行成品為輸入跑 SDXL+ControlNet，
+    # 失敗只回第一張不報錯。strength 依場景：夜景/弱光照片高、其餘中低。
+    recon_url = None
+    recon_note = ""
+    try:
+        import recon as _recon_mod
+        _dark = s0.get("exposure", 50) < 45 or float(lum0) < 0.30
+        _rk_strength = 0.50 if _dark else 0.40
+        _rk_bytes, _rk_info = _recon_mod.reconstruct(best_bytes, strength=_rk_strength, tag=f"line_{message_id}")
+        _rk_name = _save_output(f"{message_id}_recon", _rk_bytes)
+        recon_url = f"{public_base_url()}/files/{_rk_name}"
+        recon_note = f"🎨 第二張為生成式重構版（strength {_rk_strength}）"
+        text = text + "\n" + recon_note
+        _log(f"重構第二張完成: {_rk_info}")
+    except Exception as _e:
+        _log(f"重構略過（只回第一張）: {_e}")
+
     return {
         "failed": None,
         "text": text,
@@ -681,6 +698,7 @@ def _process_photo_inner(user_id: str, message_id: str) -> dict:
         "orig_total": s0["total"],
         "final_total": best_cand,
         "image_url": f"{public_base_url()}/files/{name}",
+        "recon_url": recon_url,
     }
 
 
@@ -690,7 +708,11 @@ def _fmt_dims(s: dict) -> str:
 
 
 def _save_output(message_id: str, data: bytes, raw_bytes: bytes | None = None) -> str:
-    name = f"line_{message_id}_fixed.jpg"
+    # message_id 以 _recon 結尾時存 line_<id>_recon.jpg（重構第二張），其餘維持 _fixed 命名
+    if str(message_id).endswith("_recon"):
+        name = f"line_{message_id}.jpg"
+    else:
+        name = f"line_{message_id}_fixed.jpg"
     (OUT_DIR / name).write_bytes(data)
     # 保存原圖（給 /admin/recent 對照；只在首次存在時不覆蓋）
     if raw_bytes:
@@ -1261,6 +1283,9 @@ def _run_batch(user_id: str, reply_token: str, photos: list) -> None:
             lines.append(f"{_CIRCLED[i]} {res['compact']}")
         if res.get("image_url"):
             image_urls.append(res["image_url"])
+            # 單張時第二張重構版緊接第一張（Muse #194）；多張批次只回第一張避免超限
+            if n == 1 and res.get("recon_url"):
+                image_urls.append(res["recon_url"])
 
     if n == 1:
         text = lines[0] if lines else "處理失敗"

@@ -212,14 +212,32 @@ def _face_dir_check(bgr, boxes):
     return ok, ";".join(notes) if notes else f"faces={len(boxes)} all_iou>0.5"
 
 
-def run_one(tag: str) -> dict:
-    t_all = time.time()
-    raw = open(f"out/line_{tag}_orig.jpg", "rb").read()
-    # EXIF transpose 統一座標（Muse #192：貼回前套 EXIF，避免方向錯位）
-    orig_bgr = load_bgr(raw)  # load_bgr 已做 exif_transpose
-    H0, W0 = orig_bgr.shape[:2]
-    strength = float(STRENGTH_BY_TAG.get(tag, DEFAULT_STRENGTH))
+def _text_boxes_work(bgr_work):
+    """EasyOCR 文字框（工作座標像素）。失敗回 []（守衛退回只保護人臉）。"""
+    try:
+        import ig_batch as _igb
+        reader = _igb._get_ocr_reader()
+        if reader is None:
+            return []
+        out = []
+        for _bbox, _txt, _conf in reader.readtext(bgr_work):
+            if float(_conf) < 0.30 or not str(_txt).strip():
+                continue
+            xs = [float(p[0]) for p in _bbox]
+            ys = [float(p[1]) for p in _bbox]
+            out.append((min(xs), min(ys), max(xs), max(ys)))
+        return out
+    except Exception as e:
+        print(f"[recon] OCR 文字框略過（{e}）")
+        return []
 
+
+def reconstruct(raw: bytes, strength: float = DEFAULT_STRENGTH, tag: str = "line"):
+    """重構核心（bot LINE 入口共用）：回 (jpeg_bytes, info_dict)。
+    人臉遮罩排除＋貼回、文字區遮罩排除保護；失敗拋例外由呼叫方只回第一張。"""
+    t_all = time.time()
+    orig_bgr = load_bgr(raw)  # 已 exif_transpose，統一座標
+    H0, W0 = orig_bgr.shape[:2]
     t0 = time.time()
     pos, neg = qwen_prompt(raw)
     t_prompt = time.time() - t0
@@ -237,17 +255,22 @@ def run_one(tag: str) -> dict:
 
     import torch
     gen = torch.Generator(device="cuda" if torch.cuda.is_available() else "cpu").manual_seed(42)
-    # 人臉保護（Muse 規格）：臉框（工作座標）mask=0 保留原圖，只重畫背景區
+    # 人臉＋文字保護：mask=0 保留原圖，只重畫背景區
     boxes_full = face_boxes(orig_bgr)
     mask_work = np.full((HH, WW), 255, dtype=np.uint8)
+    sx, sy = WW / max(W0, 1), HH / max(H0, 1)
     if boxes_full:
-        sx, sy = WW / max(W0, 1), HH / max(H0, 1)
         for (x, y, w, h) in boxes_full:
             px, py = int(w * sx * 0.35), int(h * sy * 0.45)
             x1 = max(0, int(x * sx) - px); y1 = max(0, int(y * sy) - py)
             x2 = min(WW, int((x + w) * sx) + px); y2 = min(HH, int((y + h) * sy) + py)
             if x2 > x1 and y2 > y1:
                 mask_work[y1:y2, x1:x2] = 0
+    for (tx1, ty1, tx2, ty2) in _text_boxes_work(work):
+        ix1, iy1 = max(0, int(tx1) - 4), max(0, int(ty1) - 4)
+        ix2, iy2 = min(WW, int(tx2) + 4), min(HH, int(ty2) + 4)
+        if ix2 > ix1 and iy2 > iy1:
+            mask_work[iy1:iy2, ix1:ix2] = 0
     t0 = time.time()
     res = pipe(
         prompt=pos, negative_prompt=neg,
@@ -255,7 +278,7 @@ def run_one(tag: str) -> dict:
         mask_image=Image.fromarray(mask_work),
         control_image=Image.fromarray(cv2.cvtColor(depth, cv2.COLOR_BGR2RGB)),
         controlnet_conditioning_scale=0.9,
-        strength=strength, guidance_scale=GUIDANCE, num_inference_steps=STEPS,
+        strength=float(strength), guidance_scale=GUIDANCE, num_inference_steps=STEPS,
         generator=gen,
     ).images[0]
     t_gen = time.time() - t0
@@ -273,6 +296,31 @@ def run_one(tag: str) -> dict:
     _ok, _note = _face_dir_check(final, boxes)
     print(f"[recon] {tag} face-check ok={_ok} {_note}")
     t_face = time.time() - t0
+    ok_enc, buf = cv2.imencode(".jpg", final, [cv2.IMWRITE_JPEG_QUALITY, 92])
+    if not ok_enc:
+        raise RuntimeError("recon encode failed")
+    info = {"tag": tag, "strength": float(strength), "prompt": pos, "negative": neg,
+            "faces_pasted": len(boxes), "face_check_ok": bool(_ok), "face_check_note": _note,
+            "orig": [W0, H0], "work": [WW, HH],
+            "t_prompt_s": round(t_prompt, 1), "t_load_s": round(t_load, 1),
+            "t_gen_s": round(t_gen, 1), "t_face_s": round(t_face, 1),
+            "t_total_s": round(time.time() - t_all, 1)}
+    return buf.tobytes(), info
+
+
+def run_one(tag: str) -> dict:
+    t_all = time.time()
+    raw = open(f"out/line_{tag}_orig.jpg", "rb").read()
+    strength = float(STRENGTH_BY_TAG.get(tag, DEFAULT_STRENGTH))
+    jpeg, info = reconstruct(raw, strength=strength, tag=tag)
+    orig_bgr = load_bgr(raw)
+    final = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+    H0, W0 = orig_bgr.shape[:2]
+    WW, HH = info["work"]
+    pos, neg = info["prompt"], info["negative"]
+    boxes = [None] * info["faces_pasted"]
+    _ok, _note = info["face_check_ok"], info["face_check_note"]
+    t_prompt, t_load, t_gen, t_face = info["t_prompt_s"], info["t_load_s"], info["t_gen_s"], info["t_face_s"]
 
     os.makedirs("out", exist_ok=True)
     cv2.imwrite(f"out/recon_{tag}_before.jpg", orig_bgr, [cv2.IMWRITE_JPEG_QUALITY, 92])

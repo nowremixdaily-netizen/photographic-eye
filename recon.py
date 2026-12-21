@@ -39,6 +39,11 @@ PROMPT_SYSTEM = (
     "positive 依序描述：場景、主體、光線、色調（大眾喜歡、明亮自然、藍天白雲柔和陽光優先），60字內英文。"
     "negative 列出要避免的：blurry, deformed faces, extra limbs, distorted text, watermark, noisy, dark underexposed。"
 )
+# Muse #196 驗收修正：強制藍天白雲柔光提亮 + 負向禁變暗禁灰（原版太保守幾乎沒變）
+FORCE_POSITIVE_PREFIX = ("bright blue sky with white clouds, soft warm sunlight, "
+                         "subject brightly lit, vibrant saturated colors, clean detailed photography, people love this photo; ")
+FORCE_NEGATIVE_SUFFIX = (", dark, underexposed, gloomy, gray, desaturated, dull, shadowy, "
+                         "overcast muted light, low exposure")
 
 
 def qwen_prompt(raw: bytes) -> tuple[str, str]:
@@ -240,6 +245,8 @@ def reconstruct(raw: bytes, strength: float = DEFAULT_STRENGTH, tag: str = "line
     H0, W0 = orig_bgr.shape[:2]
     t0 = time.time()
     pos, neg = qwen_prompt(raw)
+    pos = FORCE_POSITIVE_PREFIX + pos
+    neg = (neg + FORCE_NEGATIVE_SUFFIX) if neg else "blurry, deformed faces, extra limbs, distorted text, watermark, noisy" + FORCE_NEGATIVE_SUFFIX
     t_prompt = time.time() - t0
 
     # 工作尺寸：全程只用 (W,H) 顯式尺寸，避免 (H,W) 混用導致人臉框轉置（#192 bug 根因）

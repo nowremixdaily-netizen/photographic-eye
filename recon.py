@@ -239,6 +239,60 @@ def _text_boxes_work(bgr_work):
         return []
 
 
+def _subject_mask(bgr):
+    """主體遮罩（神像/雕刻/人像）：GDINO 大框提示＋SAM 分割，取最大連通域並膨脹。
+    回全圖 uint8（0/255，主體=255）或 None（偵測失敗）。Muse #200：主體整區排除只重構背景。"""
+    try:
+        import ig_batch as _igb
+        H, W = bgr.shape[:2]
+        got = _igb._get_gdino()
+        if got is None:
+            return None
+        processor, model, device = got
+        import torch
+        from PIL import Image as _PILImage
+        pil = _PILImage.fromarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+        best_mask, best_area = None, 0.0
+        for prompt in ["golden statue of a deity holding a staff", "large golden statue", "statue sculpture"]:
+            try:
+                inp = processor(images=pil, text=prompt, return_tensors="pt")
+                inp = {k: (v.to(device) if hasattr(v, "to") else v) for k, v in inp.items()}
+                with torch.no_grad():
+                    out = model(**inp)
+                post = processor.post_process_grounded_object_detection
+                try:
+                    res = post(out, inp["input_ids"], threshold=0.15, text_threshold=0.12, target_sizes=[(H, W)])[0]
+                except TypeError:
+                    res = post(out, threshold=0.15, text_threshold=0.12, target_sizes=[(H, W)])[0]
+                for _s, box in zip(res.get("scores", []), res.get("boxes", [])):
+                    if float(_s) < 0.18:
+                        continue
+                    x1, y1, x2, y2 = [float(v) for v in box.tolist()]
+                    if (x2 - x1) < W * 0.15 or (y2 - y1) < H * 0.15:
+                        continue  # 小框（只到頭）不要，必須是大主體框
+                    m = _igb._sam_mask_for_box(bgr, [x1, y1, x2, y2])
+                    if m is None:
+                        continue
+                    area = float((m > 0).mean())
+                    if area > best_area:
+                        best_area, best_mask = area, m
+            except Exception:
+                continue
+        if best_mask is None or best_area < 0.03 or best_area > 0.70:
+            return None
+        m = (np.asarray(best_mask) > 0).astype(np.uint8)
+        # 只保留最大連通域（去掉下方溢出碎塊）
+        n, lab, stats, _c = cv2.connectedComponentsWithStats(m, 8)
+        if n > 2:
+            big = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+            m = (lab == big).astype(np.uint8) * 255
+        m = cv2.dilate(m, np.ones((15, 15), np.uint8))
+        return m
+    except Exception as e:
+        print(f"[recon] 主體遮罩略過（{e}）")
+        return None
+
+
 def reconstruct(raw: bytes, strength: float = DEFAULT_STRENGTH, tag: str = "line"):
     """重構核心（bot LINE 入口共用）：回 (jpeg_bytes, info_dict)。
     人臉遮罩排除＋貼回、文字區遮罩排除保護；失敗拋例外由呼叫方只回第一張。"""
@@ -280,6 +334,12 @@ def reconstruct(raw: bytes, strength: float = DEFAULT_STRENGTH, tag: str = "line
         ix2, iy2 = min(WW, int(tx2) + 4), min(HH, int(ty2) + 4)
         if ix2 > ix1 and iy2 > iy1:
             mask_work[iy1:iy2, ix1:ix2] = 0
+    # 主體整區排除（Muse #200）：神像/雕刻主體不重畫，只重構天空等背景
+    subj_mask_full = _subject_mask(orig_bgr)
+    if subj_mask_full is not None:
+        sm = cv2.resize(subj_mask_full, (WW, HH), interpolation=cv2.INTER_NEAREST)
+        mask_work[sm > 0] = 0
+        print(f"[recon] {tag} 主體遮罩排除 {float((sm>0).mean()*100):.1f}%（只重構背景）")
     t0 = time.time()
     res = pipe(
         prompt=pos, negative_prompt=neg,
@@ -301,6 +361,19 @@ def reconstruct(raw: bytes, strength: float = DEFAULT_STRENGTH, tag: str = "line
     t0 = time.time()
     boxes = boxes_full
     final = paste_faces(orig_bgr, recon_full, boxes) if boxes else recon_full
+    # 高頻細節貼回（Muse #200）：主體區以原圖高頻（拉普拉斯）補回生成結果，保臉與雕刻紋理
+    if subj_mask_full is not None:
+        try:
+            _sm = (cv2.resize(subj_mask_full, (W0, H0), interpolation=cv2.INTER_NEAREST) > 0)
+            _og = cv2.cvtColor(orig_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+            _rg = cv2.cvtColor(final, cv2.COLOR_BGR2GRAY).astype(np.float32)
+            _oh = _og - cv2.GaussianBlur(_og, (0, 0), 2)
+            _rh = _rg - cv2.GaussianBlur(_rg, (0, 0), 2)
+            _f = final.astype(np.float32)
+            _add = (_oh - _rh)[:, :, None]
+            final = np.clip(_f + np.where(_sm[:, :, None], _add, 0.0), 0, 255).astype(np.uint8)
+        except Exception as _e:
+            print(f"[recon] 高頻貼回略過（{_e}）")
     # 提亮改走生成後處理（Muse #198）：Leica LUT＋曝光補償，不靠生成提亮避免雕刻變形
     t_grade = time.time()
     lut_name = None
@@ -328,6 +401,7 @@ def reconstruct(raw: bytes, strength: float = DEFAULT_STRENGTH, tag: str = "line
         raise RuntimeError("recon encode failed")
     info = {"tag": tag, "strength": float(strength), "controlnet_scale": CONTROLNET_SCALE,
             "prompt": pos, "negative": neg, "lut": lut_name,
+            "subject_masked": subj_mask_full is not None,
             "faces_pasted": len(boxes), "face_check_ok": bool(_ok), "face_check_note": _note,
             "orig": [W0, H0], "work": [WW, HH],
             "t_prompt_s": round(t_prompt, 1), "t_load_s": round(t_load, 1),

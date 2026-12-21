@@ -889,6 +889,11 @@ log：`crowd_judge_v2.log`、`crowd_judgments_v2.json`。
 - 選定組合：**MLP h128 ep500，remove-logit bias −1.25（併入 b2），temperature 1.5，清人門檻 0.50**。混淆 `[[481,133,268],[91,625,59],[177,74,2192]]`，keep→remove 11.74%、grade→remove 7.25%。
 - `scoring._trained_probs` 新增 arch='mlp' 分支（W1/b1/W2/b2＋ReLU），舊 linear 權重仍相容；正式權重已存 `crowd_classifier.pt`（n=4,100）並驗證推論載入、bot 重啟 health ok（quota 150/200）。
 
+### 同樣本對決（Muse #185：A 現行 MLP vs B softmax+bias 掃描，同一 4,995／同一 CV，列下載失敗）
+- 樣本：標籤去重 4,983；下載成功 4,954（**29 張 404 排除**：7LSh6hOlQ80, BlVbpgMKMQ0, DGHqFj0T3c5, DGwvz8gIJOI, DJE0Ou_zQhV, DRbilQrgGTZ, DS2T6knE_ps, DUBIA7nk-WE, DY_e8bzJmvn, DZHkQvICwlB, DbOEkD7ILX0, Dd1rzzGko_B, Dd4CFDSAbzr, Df4bXbKt_bT, DfxQHFeSUh6, Dg-GWuAR4u-, Dg1ZJZEAbQi, Dg25xpmyyJ3, DgRpkHboE5D, Dglgp63TZCw, Dgp1zUZBPBg, DguUCGNk6ml, DgwIOdyE59I, DgyvTD3mWc4, F7lY0wyx3U0, SWqJQC85LY0, V1F0vvqmxI0, lbSow8oJ3k0, rxL-k35Oxo0）；tiled 指標重擷時 IG 限流再失敗 685 筆，兩邊同樣排除，**共同 n=4,269**（remove 937／keep 807／grade 2,525）。註：IG 目前全面回限流 HTML，先前 854 筆中 169 筆已由嚴格檢查補回。
+- 結果（danger≤8.36% 下 recall 最高組）：**A MLP（bias−1.25/T2.0/thr0.6）acc 78.94%、danger 8.16%、recall 49.09%**，keep→remove 13.75%、grade→remove 6.38%；**B logistic 最佳（bias−2.5/T1/thr0.6）acc 74.72%、danger 7.71%、recall 40.45%**，keep→remove 12.52%、grade→remove 6.18%。Muse 指定機率 bias 0/−0.03/−0.05/−0.08/−0.10 對 logistic 幾乎不動（danger 仍 ~16%），需 logit 尺度才達標。
+- **載入 MLP**（共同樣本全資料重訓 n=4,269，temperature 2.0、remove_bias −1.25 已併入 b2）；logistic 備存 TEMP 未載入。Bot 重啟 health ok（quota 152/200），推論載入驗證通過。
+
 ### 端到端驗證 ig61–70（Muse 12-18 09:38 續批，驗收 ig51-60 10/10 後）
 - 混合判斷全數只調色（grade_only）：ig61-67/69/70 訓練分類器直判、ig68 qwen 路徑（n=0，無人群可清主題為車）。
 - 執行：全批遮罩 0.0%（crop_grade_only 為主，ig68 protect_car1 無其他車輛目標）；裁切後主體完整（ig63 右裁20% 裁出三角錐為既有 HINT）。

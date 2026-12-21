@@ -894,6 +894,11 @@ log：`crowd_judge_v2.log`、`crowd_judgments_v2.json`。
 - 結果（danger≤8.36% 下 recall 最高組）：**A MLP（bias−1.25/T2.0/thr0.6）acc 78.94%、danger 8.16%、recall 49.09%**，keep→remove 13.75%、grade→remove 6.38%；**B logistic 最佳（bias−2.5/T1/thr0.6）acc 74.72%、danger 7.71%、recall 40.45%**，keep→remove 12.52%、grade→remove 6.18%。Muse 指定機率 bias 0/−0.03/−0.05/−0.08/−0.10 對 logistic 幾乎不動（danger 仍 ~16%），需 logit 尺度才達標。
 - **載入 MLP**（共同樣本全資料重訓 n=4,269，temperature 2.0、remove_bias −1.25 已併入 b2）；logistic 備存 TEMP 未載入。Bot 重啟 health ok（quota 152/200），推論載入驗證通過。
 
+### 生成式重構驗證（Muse #188：SDXL img2img＋ControlNet depth，先驗證品質不接 LINE）
+- 新增 `recon.py`：qwen 看圖生成 positive/negative prompt → SDXL inpainting（diffusers/stable-diffusion-xl-1.0-inpainting-0.1）＋ControlNet depth（diffusers/controlnet-depth-sdxl-1.0，本次下載）img2img，strength 依場景 0.35–0.50；人臉以 YuNet 框在遮罩排除＋羽化貼回雙重保護（中文路徑下改走 TEMP ASCII 副本載入模型）。
+- 5 張驗證（out/recon_<tag>_before.jpg / _after.jpg，log：out/recon_log.jsonl）：ig911 夜市 strength 0.50／gen 19s（人臉貼回 7 張，結構保住但文字仍軟化）、ig910 海邊四格 0.40／16s（貼回 3 張）、ig915 巷弄 0.45／16s（無臉自然）、ig902 黑白 0.35／14s（黑白保留）、ig912 室內雙人 0.35／15s（貼回 2 張，臉部還原良好）。
+- 結論：結構與曝光改善有效，但全圖重畫會軟化小文字/招牌、人臉需貼回才可用；LINE 入口待品質門檻（文字區遮罩排除＋人臉貼回）確認後再接。
+
 ### 端到端驗證 ig61–70（Muse 12-18 09:38 續批，驗收 ig51-60 10/10 後）
 - 混合判斷全數只調色（grade_only）：ig61-67/69/70 訓練分類器直判、ig68 qwen 路徑（n=0，無人群可清主題為車）。
 - 執行：全批遮罩 0.0%（crop_grade_only 為主，ig68 protect_car1 無其他車輛目標）；裁切後主體完整（ig63 右裁20% 裁出三角錐為既有 HINT）。

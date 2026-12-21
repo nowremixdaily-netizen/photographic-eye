@@ -898,6 +898,7 @@ log：`crowd_judge_v2.log`、`crowd_judgments_v2.json`。
 - 新增 `recon.py`：qwen 看圖生成 positive/negative prompt → SDXL inpainting（diffusers/stable-diffusion-xl-1.0-inpainting-0.1）＋ControlNet depth（diffusers/controlnet-depth-sdxl-1.0，本次下載）img2img，strength 依場景 0.35–0.50；人臉以 YuNet 框在遮罩排除＋羽化貼回雙重保護（中文路徑下改走 TEMP ASCII 副本載入模型）。
 - 5 張驗證（out/recon_<tag>_before.jpg / _after.jpg，log：out/recon_log.jsonl）：ig911 夜市 strength 0.50／gen 19s（人臉貼回 7 張，結構保住但文字仍軟化）、ig910 海邊四格 0.40／16s（貼回 3 張）、ig915 巷弄 0.45／16s（無臉自然）、ig902 黑白 0.35／14s（黑白保留）、ig912 室內雙人 0.35／15s（貼回 2 張，臉部還原良好）。
 - 結論：結構與曝光改善有效，但全圖重畫會軟化小文字/招牌、人臉需貼回才可用；LINE 入口待品質門檻（文字區遮罩排除＋人臉貼回）確認後再接。
+- **#192 人臉方向修正**：真因不是 EXIF（兩張皆無 orientation）也不是 YuNet 框（框目視正確），而是工作尺寸 `(W,H)` 與遮罩 `(H,W)` 混用使臉框座標轉置；改為全程顯式 `(WW,HH)`＋貼回前 EXIF transpose 統一座標，並加 `_face_dir_check`（成品臉框對原框 IoU>0.5 且寬高比方向一致）自驗。重跑 ig911（貼回 7 臉、check ok）/ig912（貼回 2 臉、check ok），成品已覆寫 `out/line_recon911/912_fixed.jpg` 可下載。
 
 ### 端到端驗證 ig61–70（Muse 12-18 09:38 續批，驗收 ig51-60 10/10 後）
 - 混合判斷全數只調色（grade_only）：ig61-67/69/70 訓練分類器直判、ig68 qwen 路徑（n=0，無人群可清主題為車）。

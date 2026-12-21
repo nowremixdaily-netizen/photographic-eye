@@ -173,10 +173,50 @@ def depth_map(bgr_small):
     return depth
 
 
+def _iou(a, b):
+    ax1, ay1, ax2, ay2 = a
+    bx1, by1, bx2, by2 = b
+    ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+    ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    ua = (ax2 - ax1) * (ay2 - ay1) + (bx2 - bx1) * (by2 - by1) - inter
+    return inter / ua if ua > 0 else 0.0
+
+
+def _face_dir_check(bgr, boxes):
+    """貼回後自檢：原臉框在成品上仍能偵測到臉且 IoU>0.5、方向未轉 90°
+    （成品臉框寬高比應與原框同向：w<h 的直框貼回後仍應 w<h）。回 (ok, notes)。"""
+    try:
+        det_boxes = face_boxes(bgr)
+    except Exception:
+        return False, "detect_failed"
+    if not boxes:
+        return True, "no_faces"
+    notes = []
+    ok = True
+    for (x, y, w, h) in boxes:
+        orig_rect = (x, y, x + w, y + h)
+        best_iou, best = 0.0, None
+        for (dx, dy, dw, dh) in det_boxes:
+            iou = _iou(orig_rect, (dx, dy, dx + dw, dy + dh))
+            if iou > best_iou:
+                best_iou, best = iou, (dx, dy, dw, dh)
+        if best is None or best_iou < 0.5:
+            ok = False
+            notes.append(f"low_iou={best_iou:.2f}")
+            continue
+        # 方向：原框直立 (w<h) 時貼回框也應直立，否則疑似轉置
+        if w < h and best[2] >= best[3] * 1.15:
+            ok = False
+            notes.append(f"dir_suspect orig_w/h={w/h:.2f} new_w/h={best[2]/best[3]:.2f}")
+    return ok, ";".join(notes) if notes else f"faces={len(boxes)} all_iou>0.5"
+
+
 def run_one(tag: str) -> dict:
     t_all = time.time()
     raw = open(f"out/line_{tag}_orig.jpg", "rb").read()
-    orig_bgr = load_bgr(raw)
+    # EXIF transpose 統一座標（Muse #192：貼回前套 EXIF，避免方向錯位）
+    orig_bgr = load_bgr(raw)  # load_bgr 已做 exif_transpose
     H0, W0 = orig_bgr.shape[:2]
     strength = float(STRENGTH_BY_TAG.get(tag, DEFAULT_STRENGTH))
 
@@ -184,10 +224,11 @@ def run_one(tag: str) -> dict:
     pos, neg = qwen_prompt(raw)
     t_prompt = time.time() - t0
 
-    # 工作尺寸：長邊壓到 MAX_SIDE（保比例）
+    # 工作尺寸：全程只用 (W,H) 顯式尺寸，避免 (H,W) 混用導致人臉框轉置（#192 bug 根因）
     scale = min(1.0, MAX_SIDE / max(H0, W0))
-    ws = (max(64, int(W0 * scale)) // 8 * 8, max(64, int(H0 * scale)) // 8 * 8)
-    work = cv2.resize(orig_bgr, ws, interpolation=cv2.INTER_AREA) if scale < 1.0 else orig_bgr.copy()
+    WW = max(64, int(W0 * scale) // 8 * 8)
+    HH = max(64, int(H0 * scale) // 8 * 8)
+    work = cv2.resize(orig_bgr, (WW, HH), interpolation=cv2.INTER_AREA) if scale < 1.0 else orig_bgr.copy()
     depth = depth_map(work)
 
     t0 = time.time()
@@ -198,13 +239,13 @@ def run_one(tag: str) -> dict:
     gen = torch.Generator(device="cuda" if torch.cuda.is_available() else "cpu").manual_seed(42)
     # 人臉保護（Muse 規格）：臉框（工作座標）mask=0 保留原圖，只重畫背景區
     boxes_full = face_boxes(orig_bgr)
-    mask_work = np.full(ws[::-1], 255, dtype=np.uint8)
+    mask_work = np.full((HH, WW), 255, dtype=np.uint8)
     if boxes_full:
-        sx, sy = ws[0] / max(W0, 1), ws[1] / max(H0, 1)
+        sx, sy = WW / max(W0, 1), HH / max(H0, 1)
         for (x, y, w, h) in boxes_full:
             px, py = int(w * sx * 0.35), int(h * sy * 0.45)
             x1 = max(0, int(x * sx) - px); y1 = max(0, int(y * sy) - py)
-            x2 = min(ws[0], int((x + w) * sx) + px); y2 = min(ws[1], int((y + h) * sy) + py)
+            x2 = min(WW, int((x + w) * sx) + px); y2 = min(HH, int((y + h) * sy) + py)
             if x2 > x1 and y2 > y1:
                 mask_work[y1:y2, x1:x2] = 0
     t0 = time.time()
@@ -219,8 +260,8 @@ def run_one(tag: str) -> dict:
     ).images[0]
     t_gen = time.time() - t0
     recon_small = cv2.cvtColor(np.asarray(res.convert("RGB")), cv2.COLOR_RGB2BGR)
-    if recon_small.shape[:2] != work.shape[:2]:
-        recon_small = cv2.resize(recon_small, (work.shape[1], work.shape[0]))
+    if recon_small.shape[:2] != (HH, WW):
+        recon_small = cv2.resize(recon_small, (WW, HH))
 
     # 放回原尺寸（小圖拉回；大圖原圖貼臉需對齊到原尺寸）
     recon_full = cv2.resize(recon_small, (W0, H0), interpolation=cv2.INTER_CUBIC)
@@ -228,13 +269,17 @@ def run_one(tag: str) -> dict:
     t0 = time.time()
     boxes = boxes_full
     final = paste_faces(orig_bgr, recon_full, boxes) if boxes else recon_full
+    # 貼回自驗：IoU + 方向（#192）
+    _ok, _note = _face_dir_check(final, boxes)
+    print(f"[recon] {tag} face-check ok={_ok} {_note}")
     t_face = time.time() - t0
 
     os.makedirs("out", exist_ok=True)
     cv2.imwrite(f"out/recon_{tag}_before.jpg", orig_bgr, [cv2.IMWRITE_JPEG_QUALITY, 92])
     cv2.imwrite(f"out/recon_{tag}_after.jpg", final, [cv2.IMWRITE_JPEG_QUALITY, 92])
     rec = {"tag": tag, "strength": strength, "prompt": pos, "negative": neg,
-           "faces_pasted": len(boxes), "orig": [W0, H0], "work": list(ws),
+           "faces_pasted": len(boxes), "face_check_ok": bool(_ok), "face_check_note": _note,
+           "orig": [W0, H0], "work": [WW, HH],
            "t_prompt_s": round(t_prompt, 1), "t_load_s": round(t_load, 1),
            "t_gen_s": round(t_gen, 1), "t_face_s": round(t_face, 1),
            "t_total_s": round(time.time() - t_all, 1)}

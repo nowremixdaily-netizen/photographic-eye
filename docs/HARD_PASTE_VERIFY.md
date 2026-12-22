@@ -908,6 +908,11 @@ log：`crowd_judge_v2.log`、`crowd_judgments_v2.json`。
 - **#198 參數回修正**：Hugh 指 0.60 把神像雕刻重畫變形。改回 strength **0.35**、ControlNet 權重 **1.2** 保結構，提亮改生成後 **Leica LUT＋曝光補償**（不再靠生成）。同張神像重跑 0.35／gen 15s → `out/line_recon_test_fixed.jpg`（/files 200）：雕刻紋路與底座牌匾完整保留（0.60 版的糊化與假字消失），meanL 0.389；LINE 端同步固定 0.35。
 - **#200 主體整區保護**：Hugh 指神像臉部仍糊。新增 `_subject_mask`（GDINO 大框提示＋SAM 分割取最大連通域＋膨脹）：主體（神像/雕刻）整區在遮罩排除只重構天空等背景，生成後再以原圖高頻（拉普拉斯差）貼回主體保臉與紋理，提亮靠 Leica 後處理。同張神像重跑 0.35／CN1.2／gen 14s → `out/line_recon_test_fixed.jpg`（/files 200，Leica_Classic@65%）：臉部與雕刻清晰、無重畫變形，meanL 0.397。
 
+### 批次加速（Muse #202：100 張 19 分鐘 → 目標 <8 分鐘）
+- Profile（ig141-146）：signage scene 每張 ~11.4s、run_one 內裁切 qwen ~2.5s＋守衛偵測 2–12s＋scene qwen ~1.5s，另混合判斷內 summary 再打一次 qwen scene（每圖共 2 次場景判定）。
+- 改法：①下載 ThreadPool 8 路平行預抓；②`_summary_text` md5 快取＋現行權重 vocab 為空時跳過 summary qwen（零向量）；③招牌 NO_CROP 判定延後到混合判斷不確定（qwen/fallback 或信心<0.60）才呼 scene，確定時不打；④守衛偵測結果快取＋長邊 1024 downscale，只調色路徑略過 run_one scene 判定；⑤只調色明確不載入 SDXL/LaMa（修後複驗無遮罩時跳過）。
+- 實測對照（/admin/batch wait=1，ig141-150）：改前 196.9s／10 張（19.7s/張）→ 改後 **63.9s／10 張（6.4s/張，100 張約 6.4 分鐘 <8 分鐘）**；hybrid 平均 7.4s→1.6s、run 平均 9.7s→4.6s。逐張耗時已寫入 `out/batch_log.jsonl`（t_download_s/t_hybrid_s/t_run_s/t_item_s）。
+
 ### 端到端驗證 ig61–70（Muse 12-18 09:38 續批，驗收 ig51-60 10/10 後）
 - 混合判斷全數只調色（grade_only）：ig61-67/69/70 訓練分類器直判、ig68 qwen 路徑（n=0，無人群可清主題為車）。
 - 執行：全批遮罩 0.0%（crop_grade_only 為主，ig68 protect_car1 無其他車輛目標）；裁切後主體完整（ig63 右裁20% 裁出三角錐為既有 HINT）。

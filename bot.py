@@ -976,13 +976,48 @@ def _batch_valid_id(s: str) -> bool:
     return bool(s) and len(s) <= 64 and all(c.isalnum() or c in "_-" for c in s)
 
 
+def _batch_prefetch(items: list) -> dict:
+    """平行預下載（Muse #202 加速）：ThreadPool 8 路先抓完原圖再逐張跑管線。
+    遇 IG 限流（HTML 回應）自動退回串行重試 -- strict JPEG 頭檢查。"""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _one(item):
+        item_id = str((item or {}).get("id", "")).strip()
+        code = str((item or {}).get("code", "")).strip()
+        lut = (item or {}).get("lut") if isinstance(item, dict) else None
+        if lut not in polish.LEICA_LUTS:
+            lut = None
+        run_tag = f"{item_id}_{lut}" if lut else item_id
+        if not _batch_valid_id(item_id) or not _batch_valid_id(code):
+            return run_tag, (False, "invalid id/code")
+        run_orig = OUT_DIR / f"line_{run_tag}_orig.jpg"
+        base_orig = OUT_DIR / f"line_{item_id}_orig.jpg"
+        if run_tag != item_id and base_orig.is_file() and not run_orig.is_file():
+            run_orig.write_bytes(base_orig.read_bytes())
+        return run_tag, _batch_download(code, run_orig, force=bool((item or {}).get("force")))
+
+    out = {}
+    try:
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            for run_tag, res in ex.map(_one, items):
+                out[run_tag] = res
+    except Exception:
+        out = {}
+    return out
+
+
 def _batch_run_items(items: list, job_id: str) -> list:
-    """批次主體：下載原圖 → 混合判斷定 MODE（清人且可移除遮罩估計≤10%→protect1；
+    """批次主體：平行預下載 → 混合判斷定 MODE（清人且可移除遮罩估計≤10%→protect1；
     人群氛圍/大遮罩→crop_grade_only 依規則1；實際遮罩>15%由 run_one 自檢守衛回退）→ ig_batch.run_one 完整管線
-    （裁切/清干擾/調色/Leica LUT）。招牌文字類場景自動 NO_CROP。
+    （裁切/清干擾/調色/Leica LUT）。招牌文字類場景自動 NO_CROP（只在混合判斷不確定時才呼叫 qwen 場景判定，
+    確定時以檔案名／既有 NO_CROP 規則判定，省每張 ~11s scene 呼叫；Muse #202）。
     item 可選欄位：lut（強制 LUT，輸出 line_{id}_{lut}_fixed.jpg）、no_crop、force（強制重下載）。
-    每張 append 一行 JSONL 到 out/batch_log.jsonl。"""
+    每張含逐張耗時 append 一行 JSONL 到 out/batch_log.jsonl。"""
     import ig_batch
+
+    _t_batch0 = time.time()
+    _dl_map = _batch_prefetch(items)
+    _log(f"[batch] 預下載完成 {_t_batch0 and (time.time()-_t_batch0):.1f}s n={len(_dl_map)}")
 
     results = []
     for item in items:
@@ -1003,16 +1038,26 @@ def _batch_run_items(items: list, job_id: str) -> list:
             except Exception:
                 pass
             run_orig = OUT_DIR / f"line_{run_tag}_orig.jpg"
-            base_orig = OUT_DIR / f"line_{item_id}_orig.jpg"
-            if run_tag != item_id and base_orig.is_file() and not run_orig.is_file():
-                run_orig.write_bytes(base_orig.read_bytes())
-            ok, _dl = _batch_download(code, run_orig, force=bool((item or {}).get("force")))
+            _t_i0 = time.time()
+            _dl_t0 = time.time()
+            ok, _dl = _dl_map.get(run_tag, (False, "prefetch missing"))
+            _dl_s = round(time.time() - _dl_t0, 2)
+            if not ok:
+                # 預下載失敗（限流等）→ 串行重試一次
+                ok, _dl = _batch_download(code, run_orig, force=bool((item or {}).get("force")))
             if not ok:
                 raise RuntimeError(_dl)
             raw = run_orig.read_bytes()
-            # 招牌/文字場景 → NO_CROP（裁切會切字，Muse ig125 教訓）
-            _signage = bool((item or {}).get("no_crop"))
-            if not _signage:
+            # 混合判斷先行（分類器確定時不另呼 qwen scene；Muse #202）
+            _t_h0 = time.time()
+            j = scoring.analyze_crowd_hybrid(raw) or {}
+            _hybrid_s = round(time.time() - _t_h0, 2)
+            _uncertain = (j.get("source") in ("qwen", "fallback_keep")
+                          or (j.get("confidence") is not None and float(j.get("confidence") or 0) < 0.60))
+            # 招牌/文字場景 → NO_CROP（裁切會切字，Muse ig125 教訓）：
+            # 明確 no_crop 或分類器不確定時才呼 qwen 場景判定；確定時以既有 NO_CROP 名單判定。
+            _signage = bool((item or {}).get("no_crop")) or run_tag in ig_batch.NO_CROP
+            if not _signage and _uncertain:
                 try:
                     _scene = scoring.analyze_scene(raw) or {}
                     _txt = " ".join(str(_scene.get(k, "")) for k in
@@ -1022,7 +1067,6 @@ def _batch_run_items(items: list, job_id: str) -> list:
                     _signage = False
             if _signage:
                 ig_batch.NO_CROP.add(run_tag)
-            j = scoring.analyze_crowd_hybrid(raw) or {}
             ind = j.get("indicators") or {}
             crowd = float(ind.get("crowd_ratio") or 0.0)
             mx = float(ind.get("max_person_ratio") or 0.0)
@@ -1040,7 +1084,9 @@ def _batch_run_items(items: list, job_id: str) -> list:
             ig_batch.ITEMS[run_tag] = f"batch({code})"
             if lut:
                 ig_batch.LUT_OVERRIDE[run_tag] = lut
+            _t_r0 = time.time()
             rep = ig_batch.run_one(run_tag)
+            _run_s = round(time.time() - _t_r0, 2)
             rec.update({
                 "status": "ok", "verdict": j.get("verdict"), "verdict_code": vcode,
                 "source": j.get("source"), "confidence": j.get("confidence"),
@@ -1049,6 +1095,8 @@ def _batch_run_items(items: list, job_id: str) -> list:
                 "lut": rep.get("lut"), "mask_pct": rep.get("mask_pct"),
                 "crop": rep.get("crop") or "不裁",
                 "output": f"out/line_{run_tag}_fixed.jpg",
+                "t_download_s": _dl_s, "t_hybrid_s": _hybrid_s, "t_run_s": _run_s,
+                "t_item_s": round(time.time() - _t_i0, 2),
             })
         except Exception as e:
             import traceback

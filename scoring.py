@@ -510,17 +510,29 @@ def _feature_assemble(clip_emb, tfidf_vec, ind: dict):
                             _yolo]).astype(_np.float32)
 
 
+_summary_cache: dict = {}
+
+
 def _summary_text(image_bytes: bytes) -> str:
-    """推論期 summary：qwen 場景判定欄位拼成文字（主體＋干擾物＋是否人物主題）。"""
+    """推論期 summary：qwen 場景判定欄位拼成文字（主體＋干擾物＋是否人物主題）。
+    以影像 md5 快取（同圖在 bot 批次多次呼叫只打一次 qwen scene）。"""
+    import hashlib as _hl
+    _k = _hl.md5(image_bytes or b"").hexdigest()
+    if _k in _summary_cache:
+        return _summary_cache[_k]
     try:
         _s = analyze_scene(image_bytes) or {}
         _parts = [str(_s.get("main_subject", ""))]
         _parts += [str(o) for o in (_s.get("distracting_objects") or [])]
         if _s.get("is_about_people"):
             _parts.append("people crowd")
-        return " ".join(p for p in _parts if p).strip()
+        _out = " ".join(p for p in _parts if p).strip()
     except Exception:
-        return ""
+        _out = ""
+    if len(_summary_cache) > 512:
+        _summary_cache.clear()
+    _summary_cache[_k] = _out
+    return _out
 
 
 _trained_cache: dict = {}
@@ -555,8 +567,13 @@ def _trained_probs(image_bytes: bytes, ind: dict):
         _emb = _clip_image_emb(image_bytes)
         if _emb is None:
             return None
-        _summ = _summary_text(image_bytes)
-        _tf = _tfidf_transform(_summ, _tm["vocab"], _np.asarray(_tm["idf"], dtype=_np.float32))
+        # 現行權重 vocab 為空（TF-IDF 已停用）：直接零向量，跳過每張一次的 qwen summary（Muse #202 加速）
+        _vocab = _tm.get("vocab") or {}
+        if _vocab:
+            _summ = _summary_text(image_bytes)
+            _tf = _tfidf_transform(_summ, _vocab, _np.asarray(_tm["idf"], dtype=_np.float32))
+        else:
+            _tf = _np.zeros(0, dtype=_np.float32)
         _x = _feature_assemble(_emb, _tf, ind)
         _xs = (_x - _np.asarray(_tm["mean"], dtype=_np.float32)) / _np.asarray(_tm["std"], dtype=_np.float32)
         if _tm.get("arch") == "mlp":

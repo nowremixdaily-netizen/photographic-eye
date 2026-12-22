@@ -1495,17 +1495,23 @@ def _get_ocr_reader():
     return _ocr_reader
 
 
-def _crop_edge_forbidden_sides(bgr, crop):
-    """裁切邊界保護：人框跨裁切線禁止該側（Muse ig201-300）；文字框在邊緣 10% 內一律禁該側
-    （Muse 12-20 追加：ig455/483/524/541/808 邊緣小字被切，文字偵測改 EasyOCR＋GDINO 雙路）。
+_guard_cache: dict = {}
 
-    crop: {'left','top','right','bottom'} 百分比，只評已提議裁切的側。回傳禁止側集合。
-    - 人：左裁 L 要求框左界 > L+2 才放行（跨線即禁），右/下對稱。
-    - 文字：框任一邊落在畫面邊緣 10% 帶內（x1≤10 或 x2≥90 或 y1≤10 或 y2≥90）即禁對應側，
-      不論裁切幅度大小（小字常貼邊緣才被切）。
-    """
+
+def _guard_boxes(bgr):
+    """守衛用偵測結果快取（以影像 md5＋形狀為 key）：同一張原圖在批次流程只跑一次
+    YOLO 人框／GDINO 文字框／EasyOCR，避免每次裁切判定重複偵測（Muse #202 加速）。
+    內部以長邊 1024 downscale 偵測後放回全圖百分比座標（守衛只需百分比框，省分片時間）。"""
+    import hashlib as _hl
+    _k = _hl.md5(bgr.tobytes() if bgr is not None else b"").hexdigest() + f":{bgr.shape}" if bgr is not None else "none"
+    if _k in _guard_cache:
+        return _guard_cache[_k]
+    H0, W0 = bgr.shape[:2]
+    _gs = min(1.0, 1024.0 / max(H0, W0))
+    bgr = cv2.resize(bgr, (max(64, int(W0 * _gs)), max(64, int(H0 * _gs))),
+                       interpolation=cv2.INTER_AREA) if _gs < 1.0 else bgr
     H, W = bgr.shape[:2]
-    person_boxes = []  # (x1%, y1%, x2%, y2%)
+    person_boxes = []
     try:
         for f in declutter.find_clutter(bgr, ["person"]) or []:
             x1, y1, x2, y2 = [float(v) for v in f["box"]]
@@ -1541,7 +1547,6 @@ def _crop_edge_forbidden_sides(bgr, crop):
                 text_boxes.append(pct)
     except Exception as e:
         print(f"[裁切守衛] 招牌/文字偵測略過（{type(e).__name__}: {e}）")
-    # EasyOCR 補小字（GDINO 常漏邊緣小字）
     try:
         reader = _get_ocr_reader()
         if reader is not None:
@@ -1558,6 +1563,23 @@ def _crop_edge_forbidden_sides(bgr, crop):
                                    max(xs) / W * 100.0, max(ys) / H * 100.0))
     except Exception as e:
         print(f"[裁切守衛] OCR 略過（{type(e).__name__}: {e}）")
+    if len(_guard_cache) > 256:
+        _guard_cache.clear()
+    _guard_cache[_k] = (person_boxes, text_boxes)
+    return person_boxes, text_boxes
+
+
+def _crop_edge_forbidden_sides(bgr, crop):
+    """裁切邊界保護：人框跨裁切線禁止該側（Muse ig201-300）；文字框在邊緣 10% 內一律禁該側
+    （Muse 12-20 追加：ig455/483/524/541/808 邊緣小字被切，文字偵測改 EasyOCR＋GDINO 雙路）。
+
+    crop: {'left','top','right','bottom'} 百分比，只評已提議裁切的側。回傳禁止側集合。
+    - 人：左裁 L 要求框左界 > L+2 才放行（跨線即禁），右/下對稱。
+    - 文字：框任一邊落在畫面邊緣 10% 帶內（x1≤10 或 x2≥90 或 y1≤10 或 y2≥90）即禁對應側，
+      不論裁切幅度大小（小字常貼邊緣才被切）。
+    """
+    H, W = bgr.shape[:2]
+    person_boxes, text_boxes = _guard_boxes(bgr)
     L = float((crop or {}).get("left", 0) or 0)
     T = float((crop or {}).get("top", 0) or 0)
     R = float((crop or {}).get("right", 0) or 0)
@@ -1664,9 +1686,11 @@ def run_one(tag: str) -> dict:
         print(f"[裁切] 提示覆寫後: {crop_info}")
     if crop_info and crop_info.get("needs_crop"):
         # 裁切邊界守衛（Muse 驗收 ig201-300）：人/招牌文字貼邊跨裁切線 → 禁止該側裁切
+        # 加速（#202）：qwen 沒提議裁的側不跑守衛偵測（_guard_boxes 內 yolo/gdino/ocr 只對提議側有意義）
         try:
             _c0 = dict(crop_info["crop"])
-            _forb = _crop_edge_forbidden_sides(bgr_of(raw), _c0)
+            _any_prop = any(float(v or 0) > 0 for v in _c0.values())
+            _forb = _crop_edge_forbidden_sides(bgr_of(raw), _c0) if _any_prop else set()
             rep["crop_guard"] = sorted(_forb)
             for _side, _key in (("L", "left"), ("T", "top"), ("R", "right"), ("B", "bottom")):
                 if _side in _forb and float(_c0.get(_key, 0) or 0) > 0:
@@ -1691,11 +1715,16 @@ def run_one(tag: str) -> dict:
     if rep["crop"] is None:
         print("[裁切] 不裁")
 
-    # 2) 場景判定
-    scene = scoring.analyze_scene(work, model="qwen2.5vl:7b")
-    is_about = bool((scene or {}).get("is_about_people", True))
-    print(f"[場景] subject={(scene or {}).get('main_subject')} "
-          f"is_about_people={is_about} 干擾物={(scene or {}).get('distracting_objects')}")
+    # 2) 場景判定（只調色路徑不需要：is_about 只影響清人分支，純調色直接略過省 ~10s qwen；Muse #202）
+    if mode == "crop_grade_only":
+        scene = None
+        is_about = True
+        print("[場景] 純調色路徑略過場景判定（不影響調色結果）")
+    else:
+        scene = scoring.analyze_scene(work, model="qwen2.5vl:7b")
+        is_about = bool((scene or {}).get("is_about_people", True))
+        print(f"[場景] subject={(scene or {}).get('main_subject')} "
+              f"is_about_people={is_about} 干擾物={(scene or {}).get('distracting_objects')}")
     bgr = bgr_of(work)
     bgr_pre_remove = bgr.copy()  # 清人自檢守衛回退用（失敗時還原此幀改純調色）
     types = list(declutter.ALLOW_KEYS)
@@ -1710,7 +1739,8 @@ def run_one(tag: str) -> dict:
 
     if mode == "crop_grade_only":
         rep["detected"] = 0
-        print("[模式] 純剪裁調色：跳過所有 inpaint（不新增物件）")
+        # Muse #202 加速：只調色路徑明確不觸發任何 inpaint 模型載入（SDXL/LaMa/GDINO/SAM）
+        print("[模式] 純剪裁調色：跳過所有 inpaint 與模型載入（不新增物件）")
         rep["executed"] = True  # 已執行剪裁+調色管線（無移除步驟）
         if tag == "ig85":
             # 左裁後左緣小腿殘段定區清除（見 _repair_ig85_left_sliver）
@@ -2011,11 +2041,12 @@ def run_one(tag: str) -> dict:
     rep["removed"] = labels
     rep["repairs"] = int(getattr(declutter, "ghost_repairs", 0)) + residue_n + ghost_extra
 
-    # 4) 存檔 + 修後偵測複驗
+    # 4) 存檔 + 修後偵測複驗（只調色且無遮罩時不跑複驗偵測，省 YOLO 分片時間）
     fin_bgr = bgr_of(polished)
     fh, fw = fin_bgr.shape[:2]
+    _skip_after = (mode == "crop_grade_only" and not declutter.last_masks and not labels)
     try:
-        after = declutter.find_clutter(fin_bgr, ["person", "car", "motorcycle", "bicycle", "umbrella"])
+        after = [] if _skip_after else declutter.find_clutter(fin_bgr, ["person", "car", "motorcycle", "bicycle", "umbrella"])
         rep["detected_after"] = len(after)
         _fa2 = float(fh * fw)
         rep["nf_after"] = (
